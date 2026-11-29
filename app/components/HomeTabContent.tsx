@@ -1,18 +1,17 @@
 import React from 'react';
-import type { Card, User } from '../types';
-
-type PresetDeckCard = Pick<Card, 'front' | 'back' | 'example' | 'category'> & { id?: number };
-type PresetDeck = {
-  id: string;
-  title: string;
-  description: string;
-  category: string;
-  icon: string;
-  cards: PresetDeckCard[];
-};
+import type { Card, QuizAttempt, User } from '../types';
+import type { AdaptiveStudyPlan } from '../lib/quizReview';
+import { buildWeakCategoryStudyPlan, getWeakCategories } from '../lib/quizReview';
+import type { PresetDeck } from '../data/presets';
 
 interface HomeTabContentProps {
   user: User | null;
+  resumeSession: {
+    cardIds: number[];
+    index: number;
+    updatedAt: string;
+  } | null;
+  resumeStudySession: () => void;
   userHobby: string;
   streak: number;
   dailyGoal: number;
@@ -22,11 +21,14 @@ interface HomeTabContentProps {
     speakCompleted: boolean;
   };
   cards: Card[];
+  studyPlan: AdaptiveStudyPlan<Card>;
+  quizAttempts: QuizAttempt[];
   subContainerClass: string;
   innerBoxClass: string;
   setActiveTab: (tab: 'home' | 'study' | 'test' | 'manage' | 'shared' | 'dashboard') => void;
   setSelectedCategory: (value: string) => void;
-  startLearningPlan: (cardIds: number[]) => void;
+  startLearningPlan: (cardIds: number[], category?: string) => void;
+  onAddPresetDeck: (deck: PresetDeck) => Promise<void>;
   quickQuizCard: Card | null;
   quickQuizStatus: 'idle' | 'correct' | 'wrong';
   quickQuizOptions: string[];
@@ -36,23 +38,25 @@ interface HomeTabContentProps {
   speak: (text: string) => void;
   setQuickQuizStatus: (status: 'idle' | 'correct' | 'wrong') => void;
   PRESET_DECKS: PresetDeck[];
-  setCards: React.Dispatch<React.SetStateAction<Card[]>>;
-  setCurrentIndex: (index: number) => void;
-  showToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
 export default function HomeTabContent({
   user,
+  resumeSession,
+  resumeStudySession,
   userHobby,
   streak,
   dailyGoal,
   dailyMissions,
   cards,
+  studyPlan,
+  quizAttempts,
   subContainerClass,
   innerBoxClass,
   setActiveTab,
   setSelectedCategory,
   startLearningPlan,
+  onAddPresetDeck,
   quickQuizCard,
   quickQuizStatus,
   quickQuizOptions,
@@ -62,15 +66,12 @@ export default function HomeTabContent({
   speak,
   setQuickQuizStatus,
   PRESET_DECKS,
-  setCards,
-  setCurrentIndex,
-  showToast,
 }: HomeTabContentProps) {
   const progressPercent = Number.isFinite(dailyGoal) && dailyGoal > 0
     ? Math.min(100, Math.max(0, Math.round((dailyMissions.studyCount / dailyGoal) * 100)))
     : 0;
 
-  const dueCardsCount = cards.filter((card) => (card.interval ?? 1) <= 1 || card.repetition === 0).length;
+  const dueCardsCount = studyPlan.dueSrsCount;
   const weakCardsCount = cards.filter((card) => (card.interval ?? 1) >= 3 || (card.repetition ?? 0) <= 1).length;
   const uniqueAnswerCount = new Set(cards.map((card) => card.back)).size;
   const routineTasks = [
@@ -79,18 +80,14 @@ export default function HomeTabContent({
     { label: '音声チェックを1回試す', done: dailyMissions.speakCompleted },
   ];
   const routineProgress = Math.round((routineTasks.filter((task) => task.done).length / routineTasks.length) * 100);
-  const reviewCards = cards.filter((card) => (card.interval ?? 1) <= 1 || card.repetition === 0);
-  const planTarget = Math.max(1, Math.min(20, dailyGoal || 10));
-  const plannedReviewCards = reviewCards.slice(0, planTarget);
-  const plannedCardIds = new Set(plannedReviewCards.map((card) => card.id));
-  const plannedCards = [
-    ...plannedReviewCards,
-    ...cards
-      .filter((card) => !plannedCardIds.has(card.id))
-      .sort((a, b) => (a.interval ?? 1) - (b.interval ?? 1) || (a.repetition ?? 0) - (b.repetition ?? 0))
-      .slice(0, Math.max(0, planTarget - plannedReviewCards.length)),
-  ];
+  const plannedCards = studyPlan.cards;
+  const plannedReviewCount = studyPlan.dueCardIds.length;
   const planMinutes = Math.max(2, Math.ceil(plannedCards.length * 0.75));
+  const weakCategories = getWeakCategories(cards, quizAttempts, 3);
+  const topWeakCategory = weakCategories[0];
+  const weakCategoryCards = topWeakCategory
+    ? buildWeakCategoryStudyPlan(cards, quizAttempts, topWeakCategory.category, dailyGoal)
+    : [];
 
   return (
     <main className="flex-grow min-w-0 flex flex-col p-4 sm:p-6 lg:p-8 max-w-5xl w-full mx-auto relative z-10 space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -103,6 +100,27 @@ export default function HomeTabContent({
           現在のマイブーム: <span className="text-purple-400 font-bold">{userHobby || '未設定'}</span>
         </p>
       </section>
+
+      {resumeSession && resumeSession.index < resumeSession.cardIds.length && (
+        <section className={`rounded-[28px] border p-5 bg-gradient-to-r from-blue-500/[0.08] via-violet-500/[0.05] to-transparent ${subContainerClass}`}>
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <p className="text-[10px] font-bold tracking-[0.16em] text-blue-500">学習を中断中</p>
+              <h3 className="mt-1 text-lg font-black text-slate-800 dark:text-slate-100">続きから学習できます</h3>
+              <p className="mt-1 text-xs text-slate-500">
+                残り {resumeSession.cardIds.length - resumeSession.index}枚 ・ {resumeSession.index + 1}枚目まで進行
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={resumeStudySession}
+              className="min-h-12 shrink-0 rounded-xl bg-blue-600 px-5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-500"
+            >
+              学習を再開する
+            </button>
+          </div>
+        </section>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className={`p-5 rounded-[28px] border flex flex-col justify-between h-36 bg-gradient-to-br from-orange-50 via-white to-amber-50/80 ${subContainerClass}`}>
@@ -148,17 +166,33 @@ export default function HomeTabContent({
           </h3>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-300">
             {plannedCards.length > 0
-              ? `復習が必要な${plannedReviewCards.length}枚を先に、その後に習得度の低いカードを学習します。`
+              ? `期限到来カード${studyPlan.dueSrsCount}枚・誤答の再確認${studyPlan.dueQuizCount}枚を優先し、残りは習得度の低いカードから学習します。`
               : 'カードを追加すると、今日の学習プランをここに表示します。'}
           </p>
+          {topWeakCategory && (
+            <p className="mt-2 text-xs font-bold text-rose-500">
+              苦手カテゴリ「{topWeakCategory.category}」は誤答率 {topWeakCategory.wrongRate}%です。
+            </p>
+          )}
 
           <div className="mt-5 flex flex-col sm:flex-row sm:items-center gap-3">
             <button
-              onClick={() => plannedCards.length > 0 ? startLearningPlan(plannedCards.map((card) => card.id)) : setActiveTab('manage')}
+              onClick={() => plannedCards.length > 0 ? startLearningPlan(studyPlan.cardIds) : setActiveTab('manage')}
               className="min-h-12 rounded-xl bg-cyan-700 px-5 text-sm font-bold text-white shadow-sm transition hover:bg-cyan-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-500"
             >
               {plannedCards.length > 0 ? `${plannedCards.length}枚の学習を始める` : 'カードを追加する'}
             </button>
+            {topWeakCategory && weakCategoryCards.length > 0 && (
+              <button
+                onClick={() => startLearningPlan(
+                  weakCategoryCards.map((card) => card.id),
+                  topWeakCategory.category,
+                )}
+                className="min-h-12 rounded-xl border border-rose-500/30 bg-rose-500/10 px-5 text-sm font-bold text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-300"
+              >
+                {topWeakCategory.category}を集中復習 ({weakCategoryCards.length}枚)
+              </button>
+            )}
             {plannedCards.length > 0 && <span className="text-xs text-slate-500">今日の目標 {plannedCards.length} / {dailyGoal} 枚</span>}
           </div>
         </div>
@@ -166,7 +200,7 @@ export default function HomeTabContent({
           <div className="grid grid-cols-2 border-t border-slate-200/70 dark:border-slate-700/70">
             <div className="px-5 py-3 sm:px-6">
               <p className="text-xs text-slate-500">復習待ち</p>
-              <p className="mt-1 text-lg font-black text-slate-800 dark:text-slate-100">{plannedReviewCards.length}<span className="ml-1 text-xs font-medium text-slate-500">枚</span></p>
+              <p className="mt-1 text-lg font-black text-slate-800 dark:text-slate-100">{plannedReviewCount}<span className="ml-1 text-xs font-medium text-slate-500">枚</span></p>
             </div>
             <div className="border-l border-slate-200/70 px-5 py-3 dark:border-slate-700/70 sm:px-6">
               <p className="text-xs text-slate-500">今日の学習カード</p>
@@ -192,14 +226,22 @@ export default function HomeTabContent({
         </div>
 
         <p className="mb-3 text-xs text-slate-500">
-          苦手カード {weakCardsCount}枚 ・ 復習待ち {dueCardsCount}枚
+          苦手カード {weakCardsCount}枚 ・ 期限到来 {dueCardsCount}枚 ・ 誤答の復習 {studyPlan.dueQuizCount}枚
         </p>
 
         <div className="space-y-2">
           {routineTasks.map((task) => (
             <button
               key={task.label}
-              onClick={() => setActiveTab(task.label.includes('クイズ') ? 'test' : 'study')}
+              onClick={() => {
+                if (task.label.includes('クイズ')) {
+                  setActiveTab('test');
+                } else if (studyPlan.cardIds.length > 0) {
+                  startLearningPlan(studyPlan.cardIds);
+                } else {
+                  setActiveTab('study');
+                }
+              }}
               className={`flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition ${task.done ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-200'}`}
             >
               <span className="flex items-center gap-2 text-sm font-bold">
@@ -214,7 +256,9 @@ export default function HomeTabContent({
 
       <div className="pt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
         <button
-          onClick={() => setActiveTab('study')}
+          onClick={() => studyPlan.cardIds.length > 0
+            ? startLearningPlan(studyPlan.cardIds)
+            : setActiveTab('study')}
           className="min-h-[56px] p-4 rounded-2xl bg-gradient-to-r from-blue-700 to-cyan-600 text-white font-bold text-sm shadow-lg shadow-blue-500/20 hover:opacity-95 hover:-translate-y-0.5 active:scale-[0.99] transition-all flex items-center justify-center gap-2"
         >
           <span>今日の復習を始める</span>
@@ -236,7 +280,7 @@ export default function HomeTabContent({
               <p className="mt-1 text-sm font-bold break-words">{cards.filter((card) => (card.interval ?? 1) <= 1 || card.repetition === 0).length}枚のカードが復習待ちです</p>
             </div>
             <button
-              onClick={() => setActiveTab('study')}
+              onClick={() => startLearningPlan(studyPlan.cardIds)}
               className="shrink-0 rounded-xl bg-amber-500 px-3 py-2 text-[10px] font-mono font-bold text-slate-950 transition hover:bg-amber-400 hover:-translate-y-0.5"
             >
               今すぐ開く
@@ -383,30 +427,7 @@ export default function HomeTabContent({
 
               <div className="mt-4">
                 <button
-                  onClick={() => {
-                    const updatedCards = [...cards];
-                    deck.cards.forEach((presetCard) => {
-                      const cardAlreadyExists = updatedCards.some((c) => c.front.toLowerCase() === presetCard.front?.toLowerCase());
-                      if (!cardAlreadyExists && presetCard.front) {
-                        updatedCards.push({
-                          ...presetCard,
-                          id: cards.length > 0 ? Math.max(...cards.map((c) => c.id)) + 1 + Math.floor(Math.random() * 1000) : Math.floor(Math.random() * 1000),
-                          interval: 1,
-                          repetition: 0,
-                          efactor: 2.5,
-                          next_review_at: new Date().toISOString(),
-                          is_public: false,
-                        });
-                      }
-                    });
-
-                    setCards(updatedCards);
-                    setSelectedCategory(deck.category);
-                    setActiveTab('study');
-                    setCurrentIndex(0);
-
-                    showToast?.(`「${deck.title}」を単語帳に追加しました。さっそく学習を始めましょう！`, 'success');
-                  }}
+                  onClick={() => { void onAddPresetDeck(deck); }}
                   className="min-h-[52px] w-full py-2 bg-slate-900 hover:bg-slate-850 text-slate-300 font-mono font-bold text-[11px] tracking-wide rounded-xl border border-slate-800 transition active:scale-[0.98]"
                 >
                   📥 このパックを追加してすぐ学習する

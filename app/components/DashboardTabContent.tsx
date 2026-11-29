@@ -1,7 +1,9 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import type { Card } from '../types';
-import { getLocalDateString } from '../lib/studyGame';
+import type { Card, QuizAttempt } from '../types';
+import { getLocalDateString, summarizeWeakCards } from '../lib/studyGame';
+import { getQuizReviewSchedule, type AdaptiveStudyPlan } from '../lib/quizReview';
+import type { QuizHistorySyncStatus } from '../hooks/useQuizHistory';
 
 interface DashboardTabContentProps {
   cards: Card[];
@@ -19,6 +21,10 @@ interface DashboardTabContentProps {
   mastery: number;
   mainTabMasteredCards: number;
   deckProgress: Array<{ deckId: string | null; title: string; total: number; mastered: number; due: number }>;
+  studyPlan: AdaptiveStudyPlan<Card>;
+  quizAttempts: QuizAttempt[];
+  quizSyncStatus: QuizHistorySyncStatus;
+  onReviewWrongCards: (cardIds: number[], category?: string) => void;
 }
 
 export default function DashboardTabContent({
@@ -33,8 +39,12 @@ export default function DashboardTabContent({
   mastery,
   mainTabMasteredCards,
   deckProgress,
+  studyPlan,
+  quizAttempts,
+  quizSyncStatus,
+  onReviewWrongCards,
 }: DashboardTabContentProps) {
-  const dueCards = cards.filter((card) => (card.interval ?? 1) <= 1 || card.repetition === 0);
+  const now = new Date();
   const dailyProgressPercent = Math.min(100, Math.round((dailyMissions.studyCount / 10) * 100));
   const weeklyActivity = Array.from({ length: 7 }, (_, index) => {
     const date = new Date();
@@ -47,6 +57,99 @@ export default function DashboardTabContent({
     };
   });
   const weeklyMax = Math.max(...weeklyActivity.map((item) => item.count), 1);
+  const quizAccuracy = quizAttempts.length > 0
+    ? Math.round((quizAttempts.filter((attempt) => attempt.isCorrect).length / quizAttempts.length) * 100)
+    : null;
+  const [analyticsDays, setAnalyticsDays] = React.useState<7 | 30>(7);
+  const currentDeckCardIds = new Set(cards.map((card) => card.id));
+  const analyticsNow = new Date(now);
+  analyticsNow.setHours(0, 0, 0, 0);
+  const reviewSchedule = getQuizReviewSchedule(quizAttempts, Array.from(currentDeckCardIds));
+  const dueReviews = reviewSchedule.filter((review) => Date.parse(review.dueAt) <= now.getTime());
+  const analyticsDaysData = Array.from({ length: analyticsDays }, (_, index) => {
+    const date = new Date(analyticsNow);
+    date.setDate(date.getDate() - (analyticsDays - index - 1));
+    const dateKey = getLocalDateString(date);
+    const dayAttempts = quizAttempts.filter((attempt) => {
+      const answeredAt = Date.parse(attempt.answeredAt);
+      return Number.isFinite(answeredAt) && getLocalDateString(new Date(answeredAt)) === dateKey;
+    });
+    const correctCount = dayAttempts.filter((attempt) => attempt.isCorrect).length;
+    return {
+      date,
+      dateKey,
+      count: dayAttempts.length,
+      accuracy: dayAttempts.length > 0 ? Math.round((correctCount / dayAttempts.length) * 100) : null,
+      label: analyticsDays === 7
+        ? date.toLocaleDateString('ja-JP', { weekday: 'short' })
+        : index % 5 === 0 || index === analyticsDays - 1
+          ? `${date.getMonth() + 1}/${date.getDate()}`
+          : '',
+    };
+  });
+  const periodAttempts = analyticsDaysData.reduce((total, item) => total + item.count, 0);
+  const periodCorrect = analyticsDaysData.reduce((total, item) => (
+    total + quizAttempts.filter((attempt) => {
+      const answeredAt = Date.parse(attempt.answeredAt);
+      return Number.isFinite(answeredAt) &&
+        getLocalDateString(new Date(answeredAt)) === item.dateKey &&
+        attempt.isCorrect;
+    }).length
+  ), 0);
+  const periodAccuracy = periodAttempts > 0 ? Math.round((periodCorrect / periodAttempts) * 100) : null;
+  const categoryStats = new Map<string, { total: number; wrong: number }>();
+  for (const attempt of quizAttempts) {
+    if (!currentDeckCardIds.has(attempt.cardId)) continue;
+    const category = attempt.category?.trim() || 'General';
+    const stats = categoryStats.get(category) ?? { total: 0, wrong: 0 };
+    stats.total += 1;
+    if (!attempt.isCorrect) stats.wrong += 1;
+    categoryStats.set(category, stats);
+  }
+  const weakCategories = Array.from(categoryStats, ([category, stats]) => ({ category, ...stats }))
+    .filter((stats) => stats.wrong > 0)
+    .sort((left, right) => (right.wrong / right.total) - (left.wrong / left.total) || right.wrong - left.wrong)
+    .slice(0, 5);
+  const weakCards = summarizeWeakCards(cards, quizAttempts, 5)
+    .filter((card) => card.wrongCount > 0);
+  const forecastStart = new Date(now);
+  forecastStart.setHours(0, 0, 0, 0);
+  const reviewForecast = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(forecastStart);
+    date.setDate(date.getDate() + index);
+    const dateKey = getLocalDateString(date);
+    const endOfDay = new Date(date);
+    endOfDay.setHours(23, 59, 59, 999);
+    const cardIds = new Set<number>();
+
+    for (const card of cards) {
+      if (!card.next_review_at) {
+        if (index === 0) cardIds.add(card.id);
+        continue;
+      }
+      const dueAt = Date.parse(card.next_review_at);
+      if (!Number.isFinite(dueAt)) continue;
+      if (index === 0 && dueAt <= endOfDay.getTime()) cardIds.add(card.id);
+      if (index > 0 && getLocalDateString(new Date(dueAt)) === dateKey) cardIds.add(card.id);
+    }
+
+    for (const review of reviewSchedule) {
+      const dueAt = Date.parse(review.dueAt);
+      if (Number.isFinite(dueAt) && getLocalDateString(new Date(dueAt)) === dateKey) {
+        cardIds.add(review.cardId);
+      }
+    }
+
+    return {
+      date,
+      dateKey,
+      count: cardIds.size,
+      label: index === 0
+        ? '今日'
+        : date.toLocaleDateString('ja-JP', { weekday: 'short' }),
+    };
+  });
+  const forecastMax = Math.max(...reviewForecast.map((item) => item.count), 1);
 
   return (
     <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="flex-1 min-w-0 max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-6">
@@ -64,7 +167,7 @@ export default function DashboardTabContent({
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className={`min-w-0 p-5 rounded-3xl border text-center shadow-sm transition hover:-translate-y-0.5 ${subContainerClass}`}>
           <span className="text-[9px] font-mono font-bold text-slate-500 tracking-wider block uppercase mb-1">Total Deck Size</span>
           <span className="text-2xl font-black tracking-tight">{cards.length}</span>
@@ -80,20 +183,255 @@ export default function DashboardTabContent({
           <span className="text-2xl font-black tracking-tight text-orange-500">{streak} 🔥</span>
           <span className="text-[8px] font-mono text-slate-400 block mt-0.5">DAYS LEARNING IN A ROW</span>
         </div>
+        <div className={`min-w-0 p-5 rounded-3xl border text-center shadow-sm transition hover:-translate-y-0.5 ${subContainerClass}`}>
+          <span className="text-[9px] font-mono font-bold text-slate-500 tracking-wider block uppercase mb-1">Quiz Accuracy (Last 100)</span>
+          <span className="text-2xl font-black tracking-tight text-emerald-500">{quizAccuracy === null ? '--' : `${quizAccuracy}%`}</span>
+          <span className="text-[8px] font-mono text-slate-400 block mt-0.5">{quizAttempts.length} ANSWERS RECORDED</span>
+        </div>
       </div>
 
       <div className={`rounded-2xl border p-4 shadow-sm ${subContainerClass}`}>
         <div className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="min-w-0">
             <p className="text-[9px] font-mono font-bold tracking-[0.2em] uppercase text-amber-500">Focus today</p>
-            <p className="mt-1 text-sm font-bold break-words">{dueCards.length > 0 ? `${dueCards.length}枚が今すぐ見直し候補です` : '復習候補はありません。順調です。'} </p>
+            <p className="mt-1 text-sm font-bold break-words">
+              {studyPlan.cardIds.length > 0
+                ? `今日の統合復習キューは${studyPlan.cardIds.length}枚です（期限到来 ${studyPlan.dueCardIds.length}枚）`
+                : '復習候補はありません。順調です。'}
+            </p>
           </div>
           <div className="flex shrink-0 items-center gap-2 text-xs font-mono">
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-emerald-400">{dailyProgressPercent}%</span>
             <span className="text-slate-500">今日の進捗</span>
           </div>
         </div>
+        {studyPlan.cardIds.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onReviewWrongCards(studyPlan.cardIds)}
+            className="mt-4 min-h-11 rounded-xl bg-cyan-700 px-5 text-xs font-bold text-white transition hover:bg-cyan-600"
+          >
+            今日の統合プランを始める ({studyPlan.cardIds.length}枚)
+          </button>
+        )}
       </div>
+
+      <section className={`min-w-0 rounded-2xl border p-5 ${subContainerClass}`}>
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold">誤答カードの復習プラン</h3>
+            <p className="mt-1 text-[10px] text-slate-500">連続誤答に応じて1・3・7日後に再出題します。クイズで正解すると予定から外れます。</p>
+          </div>
+          <span className="text-xs font-mono text-slate-500">期限到来 {dueReviews.length} / 予定中 {reviewSchedule.length - dueReviews.length}</span>
+        </div>
+        {reviewSchedule.length > 0 && (
+          <>
+            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={() => onReviewWrongCards(reviewSchedule.map((review) => review.cardId))}
+                className="min-h-10 rounded-xl border border-rose-500/30 px-4 text-xs font-bold text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-300"
+              >
+                誤答すべてを復習する
+              </button>
+            </div>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {reviewSchedule.slice(0, 6).map((review) => {
+                const isDue = Date.parse(review.dueAt) <= now.getTime();
+                return (
+                  <div key={review.cardId} className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-slate-200/70 px-3 py-2 dark:border-slate-700/70">
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-bold">{review.front}</p>
+                      <p className="mt-0.5 text-[10px] text-slate-500">{review.category} ・ 連続誤答 {review.consecutiveWrongAnswers}回</p>
+                    </div>
+                    <time className={`shrink-0 text-[10px] font-bold ${isDue ? 'text-rose-500' : 'text-slate-500'}`} dateTime={review.dueAt}>
+                      {isDue ? '復習期限' : new Date(review.dueAt).toLocaleDateString('ja-JP', { month: 'numeric', day: 'numeric' })}
+                    </time>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        <div className="mt-6 flex flex-wrap items-end justify-between gap-3 border-t border-slate-200/70 pt-4 dark:border-slate-700/70">
+          <div>
+            <h3 className="text-sm font-bold">クイズの正誤履歴</h3>
+            <p className="mt-1 text-[10px] text-slate-500">
+              {quizSyncStatus === 'local'
+                ? '直近100問をこの端末のブラウザーに保存しています。'
+                : quizSyncStatus === 'syncing'
+                  ? 'クイズ履歴をSupabaseと同期しています。'
+                  : quizSyncStatus === 'synced'
+                    ? 'クイズ履歴はアカウントに同期されています。'
+                    : '同期できませんでした。履歴はこの端末に保存されています。'}
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-500">正解 {quizAttempts.filter((attempt) => attempt.isCorrect).length} / {quizAttempts.length}</span>
+        </div>
+        {quizAttempts.length === 0 ? (
+          <p className="mt-4 rounded-xl border border-dashed border-slate-300 p-5 text-center text-xs text-slate-500 dark:border-slate-700">クイズに回答すると、ここに正誤と回答内容が表示されます。</p>
+        ) : (
+          <div className="mt-4 max-h-96 space-y-2 overflow-y-auto pr-1">
+            {quizAttempts.slice(0, 20).map((attempt) => (
+              <article key={attempt.id} className="flex min-w-0 items-start gap-3 rounded-xl border border-slate-200/70 p-3 dark:border-slate-700/70">
+                <span className={`shrink-0 rounded-lg px-2 py-1 text-[10px] font-bold ${attempt.isCorrect ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'}`}>
+                  {attempt.isCorrect ? '正解' : '不正解'}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                    <p className="break-words text-xs font-bold">{attempt.question}</p>
+                    <time className="shrink-0 text-[10px] text-slate-500" dateTime={attempt.answeredAt}>
+                      {new Date(attempt.answeredAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                    </time>
+                  </div>
+                  <p className="mt-1 break-words text-[11px] text-slate-500">
+                    あなたの回答: <span className="font-medium text-slate-700 dark:text-slate-300">{attempt.userAnswer}</span>
+                    {!attempt.isCorrect && <> ・ 正解: <span className="font-bold text-emerald-600 dark:text-emerald-400">{attempt.correctAnswer}</span></>}
+                  </p>
+                  <p className="mt-1 text-[9px] text-slate-400">{attempt.category || 'General'} ・ {attempt.mode === 'choice4' ? '4択' : attempt.mode === 'typing' ? '入力' : '○ / ✕'}</p>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className={`grid min-w-0 gap-4 lg:grid-cols-2`}>
+        <div className={`min-w-0 rounded-2xl border p-5 ${subContainerClass}`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">正答率の推移</h3>
+              <p className="mt-1 text-[10px] text-slate-500">{periodAttempts}問中 {periodCorrect}問正解</p>
+            </div>
+            <div className="flex items-center rounded-lg border border-slate-200 p-0.5 dark:border-slate-700" aria-label="集計期間">
+              {([7, 30] as const).map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  aria-pressed={analyticsDays === days}
+                  onClick={() => setAnalyticsDays(days)}
+                  className={`min-h-8 rounded-md px-2.5 text-[10px] font-bold transition ${analyticsDays === days ? 'bg-blue-600 text-white' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+                >
+                  {days}日
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="mt-4 flex items-baseline gap-2">
+            <span className="text-3xl font-black text-emerald-500">{periodAccuracy === null ? '--' : `${periodAccuracy}%`}</span>
+            <span className="text-[10px] text-slate-500">直近{analyticsDays}日の正答率</span>
+          </div>
+          <div className="mt-4 flex h-28 items-end gap-1.5" role="img" aria-label={`直近${analyticsDays}日のクイズ正答率`}>
+            {analyticsDaysData.map((item) => (
+              <div key={item.dateKey} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1" title={`${item.dateKey}: ${item.accuracy === null ? '回答なし' : `${item.accuracy}%`} (${item.count}問)`}>
+                <div className="flex h-20 w-full items-end overflow-hidden rounded-t bg-slate-200/70 dark:bg-slate-800">
+                  <div
+                    className={`w-full rounded-t transition-all ${item.accuracy === null ? 'bg-slate-400/50' : item.accuracy >= 80 ? 'bg-emerald-500' : item.accuracy >= 50 ? 'bg-amber-500' : 'bg-rose-500'}`}
+                    style={{ height: `${Math.max(item.accuracy ?? 0, 4)}%` }}
+                  />
+                </div>
+                <span className="h-3 whitespace-nowrap text-[8px] text-slate-500">{item.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className={`min-w-0 rounded-2xl border p-5 ${subContainerClass}`}>
+          <div className="flex items-end justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">苦手カテゴリー</h3>
+              <p className="mt-1 text-[10px] text-slate-500">現在のデッキの直近100回答から集計</p>
+            </div>
+            <span className="text-[10px] text-slate-500">誤答率</span>
+          </div>
+          {weakCategories.length === 0 ? (
+            <p className="mt-4 rounded-xl border border-dashed border-slate-300 p-4 text-center text-xs text-slate-500 dark:border-slate-700">まだ誤答データがありません。</p>
+          ) : (
+            <div className="mt-4 space-y-3">
+              {weakCategories.map(({ category, total, wrong }) => {
+                const wrongRate = Math.round((wrong / total) * 100);
+                return (
+                  <div key={category}>
+                    <div className="mb-1 flex items-center justify-between gap-3 text-xs">
+                      <span className="min-w-0 truncate font-bold">{category}</span>
+                      <span className="shrink-0 font-mono text-rose-500">{wrongRate}% ・ {wrong}/{total}問</span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div className="h-full rounded-full bg-rose-500" style={{ width: `${wrongRate}%` }} />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cardIds = cards
+                          .filter((card) => (card.category?.trim() || 'General') === category)
+                          .map((card) => card.id);
+                        if (cardIds.length > 0) onReviewWrongCards(cardIds, category);
+                      }}
+                      className="mt-2 min-h-9 w-full rounded-lg border border-rose-500/30 px-3 text-[10px] font-bold text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-300"
+                    >
+                      このカテゴリを集中復習
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className={`grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]`}>
+        <div className={`min-w-0 rounded-2xl border p-5 ${subContainerClass}`}>
+          <div>
+            <h3 className="text-sm font-bold">復習負荷予測</h3>
+            <p className="mt-1 text-[10px] text-slate-500">SRSカードと誤答復習予定をまとめた、今後7日間の件数です。</p>
+          </div>
+          <div className="mt-5 flex h-32 items-end gap-2" role="img" aria-label="今後7日間の復習負荷予測">
+            {reviewForecast.map((item) => (
+              <div key={item.dateKey} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1.5" title={`${item.dateKey}: ${item.count}枚`}>
+                <span className="text-[10px] font-bold text-slate-500">{item.count}</span>
+                <div className="flex h-20 w-full items-end rounded-t-lg bg-slate-200/70 dark:bg-slate-800">
+                  <div
+                    className={`w-full rounded-t-lg transition-all ${item.count === 0 ? 'bg-slate-400/40' : item.count === forecastMax ? 'bg-cyan-500' : 'bg-blue-500/70'}`}
+                    style={{ height: `${item.count === 0 ? 4 : Math.max(12, Math.round((item.count / forecastMax) * 100))}%` }}
+                  />
+                </div>
+                <span className="text-[9px] font-bold text-slate-500">{item.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className={`min-w-0 rounded-2xl border p-5 ${subContainerClass}`}>
+          <div className="flex items-end justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">要復習カード</h3>
+              <p className="mt-1 text-[10px] text-slate-500">クイズの誤答が多いカードを優先表示</p>
+            </div>
+            {weakCards.length > 0 && <span className="text-[10px] text-slate-500">上位{weakCards.length}枚</span>}
+          </div>
+          {weakCards.length === 0 ? (
+            <p className="mt-4 rounded-xl border border-dashed border-slate-300 p-4 text-center text-xs text-slate-500 dark:border-slate-700">まだ復習候補はありません。</p>
+          ) : (
+            <div className="mt-4 space-y-2">
+              {weakCards.map((card) => (
+                <button
+                  key={card.cardId}
+                  type="button"
+                  onClick={() => onReviewWrongCards([card.cardId])}
+                  className="flex min-h-12 w-full min-w-0 items-center justify-between gap-3 rounded-xl border border-slate-200/70 px-3 py-2 text-left transition hover:border-rose-400/50 hover:bg-rose-500/5 dark:border-slate-700/70"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-xs font-bold">{card.front}</span>
+                    <span className="mt-0.5 block truncate text-[9px] text-slate-500">{card.category} ・ 誤答{card.wrongCount}回</span>
+                  </span>
+                  <span className="shrink-0 rounded-full bg-rose-500/10 px-2 py-1 text-[10px] font-bold text-rose-500">誤答率{card.accuracy}%</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
 
       <section className={`min-w-0 p-5 rounded-2xl border ${subContainerClass}`}>
         <h3 className="text-xs font-bold font-mono tracking-widest text-blue-500 mb-4 uppercase">DECK PROGRESS</h3>

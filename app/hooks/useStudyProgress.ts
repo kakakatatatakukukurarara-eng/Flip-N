@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { SupabaseClientMinimal } from '../types';
 import {
   buildStudyLogsMap,
@@ -7,6 +7,7 @@ import {
   getDateDifferenceInDays,
   getLocalDateString,
   incrementMissionProgress as incrementMissionProgressHelper,
+  type StudyStats,
 } from '../lib/studyGame';
 
 export type MissionType = 'study' | 'test' | 'speak';
@@ -34,9 +35,40 @@ export function useStudyProgress(
   const studyLogOwnerRef = useRef<string | null>(null);
   const studyLogWriteQueueRef = useRef(Promise.resolve());
 
+  const missionStorageKey = `flipn_daily_missions_${user?.id ?? 'guest'}`;
+
+  useEffect(() => {
+    const today = getLocalDateString();
+    try {
+      const stored = JSON.parse(localStorage.getItem(missionStorageKey) || 'null') as
+        | { date?: string; missions?: StudyStats['dailyMissions'] }
+        | null;
+      if (stored?.date === today && stored.missions) {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setDailyMissions({
+          studyCount: Math.max(0, stored.missions.studyCount || 0),
+          testCompleted: Boolean(stored.missions.testCompleted),
+          speakCompleted: Boolean(stored.missions.speakCompleted),
+        });
+      } else {
+        setDailyMissions(createInitialDailyMissions());
+      }
+    } catch {
+      setDailyMissions(createInitialDailyMissions());
+    }
+  }, [missionStorageKey, user?.id]);
+
   const incrementMissionProgress = (type: MissionType) => {
     setDailyMissions((prev) => {
       const updated = incrementMissionProgressHelper(prev, type);
+      try {
+        localStorage.setItem(missionStorageKey, JSON.stringify({
+          date: getLocalDateString(),
+          missions: updated,
+        }));
+      } catch (error) {
+        console.error('Failed to persist daily missions:', error);
+      }
 
       return updated;
     });

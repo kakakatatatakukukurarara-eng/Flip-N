@@ -28,7 +28,9 @@ interface StudyContainerProps {
     pronunciationScore: number | null;
     handleResponse: (quality: number) => void;
     isStudyPlan: boolean;
+    studyPlanLabel: string;
     clearStudyPlan: () => void;
+    finishStudyPlan: () => void;
 }
 
 export default function StudyContainer({
@@ -56,7 +58,9 @@ export default function StudyContainer({
     pronunciationScore,
     handleResponse,
     isStudyPlan,
+    studyPlanLabel,
     clearStudyPlan,
+    finishStudyPlan,
 }: StudyContainerProps) {    return (
         <main className="flex-grow min-w-0 flex flex-col items-center justify-center p-3 sm:p-6 max-w-lg w-full mx-auto relative z-10">
 
@@ -86,7 +90,7 @@ export default function StudyContainer({
 
             {isStudyPlan && (
                 <div className={`w-full mb-3 px-3 py-2 rounded-xl border flex items-center justify-between gap-3 text-[10px] font-mono ${subContainerClass}`}>
-                    <span className="font-bold text-cyan-500">今日の学習プランを実行中</span>
+                    <span className="font-bold text-cyan-500">{studyPlanLabel}</span>
                     <button
                         onClick={clearStudyPlan}
                         className="shrink-0 underline underline-offset-2 text-slate-500 hover:text-blue-500"
@@ -107,7 +111,22 @@ export default function StudyContainer({
                     </div>
                     <h4 className="text-sm font-black tracking-tight mb-1">本日の学習がすべて完了しました！</h4>
                     <p className="text-[11px] text-slate-400 font-mono mb-4">GREAT JOB! YOU RETAINED {displayCards.length} CARDS.</p>
-                    <button onClick={() => setCurrentIndex(0)} className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-[11px] font-mono font-bold border border-slate-700 transition">REVIEW AGAIN</button>
+                    <div className="flex flex-col sm:flex-row justify-center gap-2">
+                        {isStudyPlan && (
+                            <button
+                                onClick={finishStudyPlan}
+                                className="px-4 py-2 bg-cyan-700 hover:bg-cyan-600 text-white rounded-xl text-[11px] font-bold transition"
+                            >
+                                ホームへ戻る
+                            </button>
+                        )}
+                        <button
+                            onClick={() => setCurrentIndex(0)}
+                            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-[11px] font-mono font-bold border border-slate-700 transition"
+                        >
+                            REVIEW AGAIN
+                        </button>
+                    </div>
                 </motion.div>
             ) : (
                 <div className="w-full space-y-4">

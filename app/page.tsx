@@ -13,6 +13,7 @@ import SettingsModal from './components/SettingsModal';
 import { useAuth } from './hooks/useAuth';
 import AuthModal from './components/AuthModal';
 import { useQuiz } from './hooks/useQuiz';
+import { useQuizHistory } from './hooks/useQuizHistory';
 import { useStudyProgress } from './hooks/useStudyProgress';
 import { useDeckSharing } from './hooks/useDeckSharing';
 import QuizContainer from './components/QuizContainer';
@@ -25,12 +26,17 @@ import DashboardTabContent from './components/DashboardTabContent';
 import CourseSelectorModal from './components/CourseSelectorModal';
 import CardExplainModal, { type CardExplanation } from './components/CardExplainModal';
 import { COURSE_PRESETS, PRESET_DECKS } from './data/presets';
+import { parseCsvRows, stringifyCsvRows } from './lib/csv';
 import { buildQuizChoices } from './lib/studyGame';
+import { buildAdaptiveStudyPlan } from './lib/quizReview';
+import { findDuplicateCardValues, normalizeCardText } from './lib/cardManagement';
+import { clearOfflineMutation, enqueueOfflineMutation, readOfflineMutations } from './lib/offlineQueue';
 import type { Deck } from './types';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
 const supabase = createClient(supabaseUrl, supabaseAnonKey);
+const UNASSIGNED_DECK_VALUE = '__unassigned__';
 
 async function getAIRequestHeaders() {
   const { data: { session }, error } = await supabase.auth.getSession();
@@ -76,6 +82,16 @@ interface PageUser {
   id: string;
   displayName?: string;
 }
+
+interface StudySessionSnapshot {
+  cardIds: number[];
+  index: number;
+  selectedCategory: string;
+  searchQuery: string;
+  updatedAt: string;
+}
+
+const STUDY_SESSION_STORAGE_KEY = 'flipn-study-session-v1';
 
 function normalizeSpeechText(text: string) {
   return text.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
@@ -129,13 +145,27 @@ export default function UltimateStudyExperience() {
   const [newDeckDesc, setNewDeckDesc] = useState('');
   const [isDeckPublic, setIsDeckPublic] = useState(false);
   const [sharedCards, setSharedCards] = useState<Card[]>([]);
+  const migratedGuestUserRef = useRef<string | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [resumeSession, setResumeSession] = useState<StudySessionSnapshot | null>(null);
+  const hasRestoredStudySessionRef = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [offlineQueueCount, setOfflineQueueCount] = useState(() =>
+    typeof window === 'undefined' ? 0 : readOfflineMutations().length
+  );
   const [activeTab, setActiveTab] = useState<'home' | 'study' | 'test' | 'manage' | 'shared' | 'dashboard'>('home');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [isHydrated, setIsHydrated] = useState(false);
   const toastTimeoutRef = useRef<number | null>(null);
   const studyAnswerInFlightRef = useRef(false);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('tab') !== 'study') return;
+    // The notification URL is external state that selects the initial app tab.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setActiveTab('study');
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.hash}`);
+  }, []);
 
   useEffect(() => {
     const savedTheme = window.localStorage.getItem('user_theme');
@@ -160,6 +190,8 @@ export default function UltimateStudyExperience() {
     if (toastTimeoutRef.current !== null) window.clearTimeout(toastTimeoutRef.current);
   }, []);
 
+  const { attempts: quizAttempts, recordAttempt, syncStatus: quizHistorySyncStatus } = useQuizHistory(user?.id ?? null, supabase);
+
   const {
     isProfileOpen,
     setIsProfileOpen,
@@ -173,6 +205,10 @@ export default function UltimateStudyExperience() {
     setAvatarUrl,
     handleSaveProfile
   } = useProfile(user, supabase, showToast);
+  const adaptiveStudyPlan = useMemo(
+    () => buildAdaptiveStudyPlan(cards, quizAttempts, dailyGoal),
+    [cards, dailyGoal, quizAttempts],
+  );
 
   const {
     isSettingsOpen,
@@ -183,6 +219,10 @@ export default function UltimateStudyExperience() {
     setAudioSpeed,
     testTimer,
     setTestTimer,
+    reminderEnabled,
+    setReminderEnabled,
+    reminderTime,
+    setReminderTime,
     handleSaveSettings,
   } = useSettings(user, supabase, showToast);
 
@@ -196,6 +236,8 @@ export default function UltimateStudyExperience() {
     handleAuth,
     handleOAuthLogin,
     handleLogout, // 💡 ヘッダーやメニューのログアウトボタン部分でこれを使うようになります！
+    handleResetPassword,
+    handleDeleteAccount,
   } = useAuth(supabase, showToast);
 
   const {
@@ -203,6 +245,7 @@ export default function UltimateStudyExperience() {
     setQuizMode,
     quizIndex,
     quizScore,
+    quizWrongCardIds,
     quizOptions,
     quizSelected,
     typingAnswer,
@@ -215,7 +258,7 @@ export default function UltimateStudyExperience() {
     handleChoice4Answer,
     handleTypingSubmit,
     handleBooleanAnswer,
-  } = useQuiz(cards, testTimer, speak); // 💡 testTimer と speak を渡して連動！
+  } = useQuiz(cards, testTimer, speak, recordAttempt);
 
   // 🎮 ミニクイズを生成する関数
   const generateQuickQuiz = useCallback(() => {
@@ -264,18 +307,33 @@ export default function UltimateStudyExperience() {
     const reader = new FileReader();
     reader.onload = async (event) => {
       const text = event.target?.result as string;
-        const lines = text.split('\n');
-      const newCards: Array<Pick<Card, 'front' | 'back' | 'example' | 'category' | 'is_public' | 'interval' | 'next_review_at' | 'user_id' | 'deck_id'>> = [];
+      try {
+        const rows = parseCsvRows(text);
+        const normalizedHeader = (rows[0] || []).map((value) => value.trim().toLowerCase());
+        const findColumn = (aliases: string[]) => normalizedHeader.findIndex((value) => aliases.includes(value));
+        const frontHeader = findColumn(['front', '表', '学習する言葉', '単語']);
+        const backHeader = findColumn(['back', '裏', '日本語の意味', '意味']);
+        const hasHeader = frontHeader >= 0 && backHeader >= 0;
+        const columns = hasHeader
+          ? {
+              front: frontHeader,
+              back: backHeader,
+              example: findColumn(['example', '例文']),
+              category: findColumn(['category', 'カテゴリ', 'カテゴリー']),
+            }
+          : { front: 0, back: 1, example: 2, category: 3 };
+        const newCards: Array<Pick<Card, 'front' | 'back' | 'example' | 'category' | 'is_public' | 'interval' | 'next_review_at' | 'user_id' | 'deck_id'>> = [];
 
-      // 簡易CSVパース (1行目: 英語, 2行目: 日本語, 3行目: 例文)
-      lines.forEach((line) => {
-        const columns = line.split(',');
-        if (columns[0] && columns[1]) {
+        for (const row of rows.slice(hasHeader ? 1 : 0)) {
+          const front = row[columns.front]?.trim() || '';
+          const back = row[columns.back]?.trim() || '';
+          if (!front || !back) continue;
+
           newCards.push({
-            front: columns[0].trim(),
-            back: columns[1].trim(),
-            example: columns[2] ? columns[2].trim() : "",
-            category: "Imported",
+            front,
+            back,
+            example: row[columns.example]?.trim() || '',
+            category: row[columns.category]?.trim() || 'Imported',
             is_public: false,
             interval: 1,
             next_review_at: new Date().toISOString(),
@@ -283,22 +341,58 @@ export default function UltimateStudyExperience() {
             deck_id: currentDeckId,
           });
         }
-      });
 
-      if (newCards.length > 0 && user) {
-        const { error } = await supabase.from('cards').insert(newCards);
-        if (error) {
-          showToast('CSVの保存に失敗しました。', 'error');
-          return;
+        if (newCards.length > 0 && user) {
+          const knownCards = new Set(cards.map((card) => `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`));
+          const importedCards = findDuplicateCardValues(newCards.map((card) => ({ id: 0, front: card.front, back: card.back })))
+            .map((card) => newCards.find((newCard) => normalizeCardText(newCard.front) === normalizeCardText(card.front) && normalizeCardText(newCard.back) === normalizeCardText(card.back)))
+            .filter((card): card is (typeof newCards)[number] => Boolean(card))
+            .filter((card) => {
+              const key = `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`;
+              if (knownCards.has(key)) return false;
+              knownCards.add(key);
+              return true;
+            });
+          if (importedCards.length === 0) {
+            showToast('インポートできる新しいカードがありません。', 'info');
+            return;
+          }
+          const { error } = await supabase.from('cards').insert(importedCards);
+          if (error) {
+            showToast('CSVの保存に失敗しました。', 'error');
+            return;
+          }
+          await fetchCards();
+          showToast(`${newCards.length}個の単語をCSVからインポートしました！`, 'success');
+        } else if (newCards.length === 0) {
+          showToast('インポートできるカードがありません。CSVの列を確認してください。', 'error');
+        } else {
+          showToast('CSVからカードを保存するにはログインが必要です。', 'error');
         }
-        await fetchCards();
-        // 💡 ここで既存のcardsステートに追加（またはSupabaseにインサート）
-        // setCards([...cards, ...newCards]); // 既存のカード配列がある場合
-        showToast(`${newCards.length}個の単語をCSVから爆速インポートしました！`, 'success');
-
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : 'CSVを読み取れませんでした。', 'error');
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleCSVExport = () => {
+    if (cards.length === 0) return;
+
+    const rows = [
+      ['front', 'back', 'example', 'category'],
+      ...cards.map((card) => [card.front, card.back, card.example || '', card.category || '']),
+    ];
+    const blob = new Blob([`\uFEFF${stringifyCsvRows(rows)}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const deckTitle = decks.find((deck) => deck.id === currentDeckId)?.title || 'unassigned';
+    const safeDeckTitle = deckTitle.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'cards';
+    link.href = url;
+    link.download = `flipn-${safeDeckTitle}-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`${cards.length}枚のカードを書き出しました。`, 'success');
   };
 
 
@@ -352,9 +446,6 @@ export default function UltimateStudyExperience() {
     setUserHobby('');
     setDailyGoal(20);
     setAvatarUrl('');
-    setIsAutoPlay(true);
-    setAudioSpeed('1.0');
-    setTestTimer('none');
     setIsProfileOpen(false);
     setIsSettingsOpen(false);
 
@@ -410,6 +501,7 @@ export default function UltimateStudyExperience() {
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'error' | 'info'>('info');
+  const [undoDeletedCard, setUndoDeletedCard] = useState<Card | null>(null);
 
   const [showCourseSelector, setShowCourseSelector] = useState(false);
 
@@ -428,6 +520,7 @@ export default function UltimateStudyExperience() {
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [studyPlanCardIds, setStudyPlanCardIds] = useState<number[] | null>(null);
+  const [personalizedStudyCategory, setPersonalizedStudyCategory] = useState<string | null>(null);
 
   const frontInputRef = useRef<HTMLInputElement>(null);
 
@@ -571,13 +664,193 @@ export default function UltimateStudyExperience() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!user) {
+      return;
+    }
+    if (migratedGuestUserRef.current === user.id) return;
+    migratedGuestUserRef.current = user.id;
+
+    void (async () => {
+      try {
+        const guestShared = JSON.parse(localStorage.getItem('guest_shared_cards') || '[]') as unknown;
+        const guestCustom = JSON.parse(localStorage.getItem('guest_custom_cards') || '[]') as unknown;
+        const guestCards = [
+          ...(Array.isArray(guestShared) ? guestShared as Card[] : []),
+          ...(Array.isArray(guestCustom) ? guestCustom as Card[] : []),
+        ];
+
+        if (guestCards.length > 0) {
+          const { data: existingCards } = await supabase
+            .from('cards')
+            .select('id, front, back')
+            .eq('user_id', user.id);
+          const knownCards = new Set((existingCards || []).map((card: { front: string; back: string }) =>
+            `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`
+          ));
+          const uniqueGuestCards = guestCards.filter((card) => {
+            const key = `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`;
+            if (knownCards.has(key)) return false;
+            knownCards.add(key);
+            return true;
+          });
+
+          if (uniqueGuestCards.length > 0) {
+            const cardsToInsert = uniqueGuestCards.map((card) => ({
+              front: card.front,
+              back: card.back,
+              example: card.example,
+              category: card.category || 'Imported',
+              user_id: user.id,
+              interval: card.interval || 1,
+              efactor: card.efactor || 2.5,
+              repetition: card.repetition || 0,
+              next_review_at: card.next_review_at || new Date().toISOString(),
+              is_public: false,
+              deck_id: null,
+            }));
+            const { data: insertedCards, error } = await supabase
+              .from('cards')
+              .insert(cardsToInsert)
+              .select('*');
+            if (error) throw error;
+
+            const guestProgress = JSON.parse(localStorage.getItem('guest_study_progress') || '{}') as Record<string, Record<string, unknown>>;
+            for (const guestCard of uniqueGuestCards) {
+              const progress = guestProgress[String(guestCard.id)];
+              if (!progress) continue;
+              const insertedCard = (insertedCards || []).find((card: Card) =>
+                normalizeCardText(card.front) === normalizeCardText(guestCard.front) &&
+                normalizeCardText(card.back) === normalizeCardText(guestCard.back)
+              );
+              if (insertedCard) {
+                await supabase.from('cards').update(progress).eq('id', insertedCard.id).eq('user_id', user.id);
+              }
+            }
+            notifyGuestCardsMigrated(uniqueGuestCards.length);
+          }
+
+          localStorage.removeItem('guest_shared_cards');
+          localStorage.removeItem('guest_custom_cards');
+          localStorage.removeItem('guest_study_progress');
+        }
+
+        const guestQuizKey = 'flipn_quiz_history_guest';
+        const userQuizKey = `flipn_quiz_history_${user.id}`;
+        const guestAttempts = JSON.parse(localStorage.getItem(guestQuizKey) || '[]') as unknown;
+        if (Array.isArray(guestAttempts) && guestAttempts.length > 0) {
+          const userAttempts = JSON.parse(localStorage.getItem(userQuizKey) || '[]') as unknown;
+          const merged = [
+            ...guestAttempts,
+            ...(Array.isArray(userAttempts) ? userAttempts : []),
+          ].filter((attempt, index, all) => all.findIndex((item) => JSON.stringify(item) === JSON.stringify(attempt)) === index)
+            .slice(0, 100);
+          localStorage.setItem(userQuizKey, JSON.stringify(merged));
+          localStorage.removeItem(guestQuizKey);
+        }
+
+        const guestMissionKey = 'flipn_daily_missions_guest';
+        const guestMissions = localStorage.getItem(guestMissionKey);
+        if (guestMissions) {
+          localStorage.setItem(`flipn_daily_missions_${user.id}`, guestMissions);
+          localStorage.removeItem(guestMissionKey);
+        }
+
+        const guestChallengeKey = 'flipn_challenge_start_guest';
+        const challengeStart = localStorage.getItem(guestChallengeKey);
+        if (challengeStart) {
+          localStorage.setItem(`flipn_challenge_start_${user.id}`, challengeStart);
+          localStorage.setItem(`flipn_challenge_start_${user.id}_baseline`, localStorage.getItem(`${guestChallengeKey}_baseline`) || '0');
+          localStorage.removeItem(guestChallengeKey);
+          localStorage.removeItem(`${guestChallengeKey}_baseline`);
+        }
+
+        const localLogs = JSON.parse(localStorage.getItem('study_logs_local') || '{}') as Record<string, number>;
+        const { data: remoteLogs } = await supabase
+          .from('study_logs')
+          .select('study_date, card_count')
+          .eq('user_id', user.id);
+        const mergedLogs = new Map<string, number>();
+        for (const row of (remoteLogs || []) as Array<{ study_date: string; card_count: number }>) {
+          mergedLogs.set(row.study_date, row.card_count);
+        }
+        for (const [date, count] of Object.entries(localLogs)) {
+          mergedLogs.set(date, Math.max(mergedLogs.get(date) || 0, count));
+        }
+        if (mergedLogs.size > 0) {
+          await supabase.from('study_logs').upsert(
+            Array.from(mergedLogs, ([study_date, card_count]) => ({ user_id: user.id, study_date, card_count })),
+            { onConflict: 'user_id,study_date' },
+          );
+          localStorage.removeItem('study_logs_local');
+        }
+
+        await refreshCurrentCards();
+      } catch (error) {
+        console.error('Failed to migrate guest data:', error);
+        migratedGuestUserRef.current = null;
+      }
+    })();
+  }, [user]);
+
+  useEffect(() => {
+    const updateQueueCount = () => setOfflineQueueCount(readOfflineMutations().length);
+    updateQueueCount();
+    window.addEventListener('flipn-offline-queue-updated', updateQueueCount);
+    window.addEventListener('online', updateQueueCount);
+    return () => {
+      window.removeEventListener('flipn-offline-queue-updated', updateQueueCount);
+      window.removeEventListener('online', updateQueueCount);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !navigator.onLine) return;
+    const queue = readOfflineMutations();
+    if (queue.length === 0) return;
+
+    void (async () => {
+      for (const mutation of queue) {
+        try {
+          if (mutation.type === 'card.insert') {
+            const { error } = await supabase.from('cards').insert([mutation.payload]);
+            if (error) throw error;
+          } else if (mutation.type === 'card.update') {
+            const { error } = await supabase.from('cards').update(mutation.payload).eq('id', mutation.cardId).eq('user_id', user.id);
+            if (error) throw error;
+          } else {
+            const { error } = await supabase.from('cards').delete().eq('id', mutation.cardId).eq('user_id', user.id);
+            if (error) throw error;
+          }
+          clearOfflineMutation(mutation.id);
+        } catch (error) {
+          console.error('Failed to flush offline mutation:', error);
+          break;
+        }
+      }
+      setOfflineQueueCount(readOfflineMutations().length);
+      if (readOfflineMutations().length === 0) {
+        notifyOfflineSynced();
+        await refreshCurrentCards();
+      }
+    })();
+  }, [user, offlineQueueCount]);
+
   const refreshUserDecksAndSharedCards = useEffectEvent((currentUser: PageUser | null) => {
     void fetchMyDecks(currentUser);
     void fetchSharedCards();
   });
 
-  const refreshCurrentCards = useEffectEvent(() => {
-    void fetchCards();
+  const refreshCurrentCards = useEffectEvent(async () => {
+    await fetchCards();
+  });
+
+  const notifyOfflineSynced = useEffectEvent(() => {
+    showToast('オフライン中の変更を同期しました。', 'success');
+  });
+
+  const notifyGuestCardsMigrated = useEffectEvent((cardCount: number) => {
+    showToast(`${cardCount}枚のゲストカードをアカウントへ移行しました。`, 'success');
   });
 
   useEffect(() => {
@@ -606,15 +879,27 @@ export default function UltimateStudyExperience() {
     setLoading(true);
     if (!user) {
       let guestSharedCards: Card[] = [];
+      let guestCustomCards: Card[] = [];
+      let guestStudyProgress: Record<string, Pick<Card, 'interval' | 'efactor' | 'repetition' | 'next_review_at'>> = {};
       try {
         const storedCards: unknown = JSON.parse(localStorage.getItem('guest_shared_cards') || '[]');
         if (Array.isArray(storedCards)) guestSharedCards = storedCards as Card[];
+        const storedCustomCards: unknown = JSON.parse(localStorage.getItem('guest_custom_cards') || '[]');
+        if (Array.isArray(storedCustomCards)) guestCustomCards = storedCustomCards as Card[];
+        const storedProgress: unknown = JSON.parse(localStorage.getItem('guest_study_progress') || '{}');
+        if (storedProgress && typeof storedProgress === 'object') {
+          guestStudyProgress = storedProgress as typeof guestStudyProgress;
+        }
       } catch (error) {
         console.error('Failed to load guest shared cards:', error);
       }
       setCards([
-        ...COURSE_PRESETS.daily.map((c, i) => ({ id: -i, ...c, interval: 1, next_review_at: "" })),
-        ...guestSharedCards,
+        ...COURSE_PRESETS.daily.map((c, i) => {
+          const card = { id: -i, ...c, interval: 1, next_review_at: '' } as Card;
+          return { ...card, ...guestStudyProgress[String(card.id)] };
+        }),
+        ...guestSharedCards.map((card) => ({ ...card, ...guestStudyProgress[String(card.id)] })),
+        ...guestCustomCards.map((card) => ({ ...card, ...guestStudyProgress[String(card.id)] })),
       ]);
       setLoading(false);
       return;
@@ -700,6 +985,11 @@ export default function UltimateStudyExperience() {
 
   async function handleImportCard(sharedCard: Card) {
     if (!user) return;
+    const key = `${normalizeCardText(sharedCard.front)}\u0000${normalizeCardText(sharedCard.back)}`;
+    if (cards.some((card) => `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}` === key)) {
+      showToast('このカードはすでに登録されています。', 'info');
+      return;
+    }
     try {
       const { error } = await supabase.from('cards').insert([
         {
@@ -771,8 +1061,80 @@ export default function UltimateStudyExperience() {
     }
   }
 
+  async function handleUpdateDeck(deckId: string, title: string, description: string, isPublic: boolean) {
+    if (!user) {
+      showToast('デッキを編集するにはログインが必要です。', 'error');
+      return;
+    }
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      showToast('デッキ名を入力してください。', 'error');
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('decks')
+        .update({
+          title: trimmedTitle,
+          description: description.trim(),
+          is_public: isPublic,
+        })
+        .eq('id', deckId)
+        .eq('user_id', user.id)
+        .select('id, title, description, is_public, user_id')
+        .single();
+
+      if (error) throw error;
+      if (!data) throw new Error('更新したデッキを読み込めませんでした。');
+
+      setDecks((previous) => previous.map((deck) => deck.id === deckId ? data as Deck : deck));
+      showToast('デッキを更新しました。', 'success');
+    } catch (error) {
+      console.error('Failed to update deck:', error);
+      showToast(error instanceof Error ? error.message : 'デッキを更新できませんでした。', 'error');
+    }
+  }
+
+  async function handleDeleteDeck(deckId: string) {
+    if (!user) {
+      showToast('デッキを削除するにはログインが必要です。', 'error');
+      return;
+    }
+
+    try {
+      const { error: cardsError } = await supabase
+        .from('cards')
+        .update({ deck_id: null })
+        .eq('user_id', user.id)
+        .eq('deck_id', deckId);
+      if (cardsError) throw cardsError;
+
+      const { error: deckError } = await supabase
+        .from('decks')
+        .delete()
+        .eq('id', deckId)
+        .eq('user_id', user.id);
+      if (deckError) throw deckError;
+
+      setDecks((previous) => previous.filter((deck) => deck.id !== deckId));
+      setCurrentDeckId((previous) => previous === deckId ? null : previous);
+      setTargetDeckId((previous) => previous === deckId ? null : previous);
+      await Promise.all([fetchMyDecks(user), fetchCards()]);
+      showToast('デッキを削除し、カードを未分類に戻しました。', 'success');
+    } catch (error) {
+      console.error('Failed to delete deck:', error);
+      showToast(error instanceof Error ? error.message : 'デッキを削除できませんでした。', 'error');
+    }
+  }
+
   async function moveCardsToDeck(copyCards: boolean) {
-    if (!user || !targetDeckId || currentDeckId === targetDeckId || cards.length === 0) return;
+    if (!user || !targetDeckId || cards.length === 0) return;
+    const resolvedTargetDeckId = targetDeckId === UNASSIGNED_DECK_VALUE ? null : targetDeckId;
+    if (currentDeckId === resolvedTargetDeckId) {
+      showToast('移動先のデッキを選択してください。', 'error');
+      return;
+    }
 
     try {
       if (copyCards) {
@@ -782,7 +1144,7 @@ export default function UltimateStudyExperience() {
           return {
             ...cardData,
             user_id: user.id,
-            deck_id: targetDeckId,
+            deck_id: resolvedTargetDeckId,
           };
         });
         const { error } = await supabase.from('cards').insert(cardsToCopy);
@@ -790,8 +1152,9 @@ export default function UltimateStudyExperience() {
       } else {
         const { error } = await supabase
           .from('cards')
-          .update({ deck_id: targetDeckId })
-          .in('id', cards.map((card) => card.id));
+          .update({ deck_id: resolvedTargetDeckId })
+          .in('id', cards.map((card) => card.id))
+          .eq('user_id', user.id);
         if (error) throw error;
       }
 
@@ -799,7 +1162,7 @@ export default function UltimateStudyExperience() {
       if (copyCards) {
         await fetchCards();
       } else {
-        setCurrentDeckId(targetDeckId);
+        setCurrentDeckId(resolvedTargetDeckId);
         setCurrentIndex(0);
         setIsFlipped(false);
       }
@@ -807,6 +1170,165 @@ export default function UltimateStudyExperience() {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'デッキ操作に失敗しました。';
       showToast(message, 'error');
+    }
+  }
+
+  async function handleAddPresetDeck(deck: (typeof PRESET_DECKS)[number]) {
+    const normalize = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+    const existing = new Set(cards.map((card) => `${normalize(card.front)}\u0000${normalize(card.back)}`));
+    const newPresetCards = deck.cards.filter((card) => {
+      const key = `${normalize(card.front)}\u0000${normalize(card.back)}`;
+      if (!card.front.trim() || !card.back.trim() || existing.has(key)) return false;
+      existing.add(key);
+      return true;
+    });
+
+    if (newPresetCards.length === 0) {
+      showToast(`「${deck.title}」のカードはすでに追加済みです。`, 'info');
+      return;
+    }
+
+    const nextReviewAt = new Date().toISOString();
+    try {
+      if (user) {
+        const { error } = await supabase.from('cards').insert(newPresetCards.map((card) => ({
+          front: card.front,
+          back: card.back,
+          example: card.example || null,
+          category: card.category || deck.category,
+          user_id: user.id,
+          interval: 1,
+          efactor: 2.5,
+          repetition: 0,
+          next_review_at: nextReviewAt,
+          is_public: false,
+          deck_id: currentDeckId,
+        })));
+        if (error) throw error;
+        await fetchCards();
+      } else {
+        const storedCards: unknown = JSON.parse(localStorage.getItem('guest_custom_cards') || '[]');
+        if (!Array.isArray(storedCards)) throw new Error('保存済みカードのデータ形式が正しくありません。');
+        const baseId = Math.max(Date.now(), ...cards.map((card) => card.id + 1));
+        const addedCards: Card[] = newPresetCards.map((card, index) => ({
+          id: baseId + index,
+          front: card.front,
+          back: card.back,
+          example: card.example || null,
+          category: card.category || deck.category,
+          interval: 1,
+          efactor: 2.5,
+          repetition: 0,
+          next_review_at: nextReviewAt,
+          is_public: false,
+          deck_id: null,
+        }));
+        localStorage.setItem('guest_custom_cards', JSON.stringify([...storedCards, ...addedCards]));
+        setCards((previous) => [...previous, ...addedCards]);
+      }
+
+      setSelectedCategory(deck.category);
+      setCurrentIndex(0);
+      setIsFlipped(false);
+      setActiveTab('study');
+      showToast(`「${deck.title}」から${newPresetCards.length}枚を保存しました。`, 'success');
+    } catch (error) {
+      console.error('おすすめカードパックの保存に失敗しました:', error);
+      showToast(error instanceof Error ? error.message : 'カードパックを保存できませんでした。', 'error');
+    }
+  }
+
+  async function handleBulkDeleteCards(cardIds: number[]) {
+    if (!user) {
+      showToast('カードを一括削除するにはログインが必要です。', 'error');
+      return false;
+    }
+
+    try {
+      const { error } = await supabase
+        .from('cards')
+        .delete()
+        .in('id', cardIds)
+        .eq('user_id', user.id);
+      if (error) throw error;
+      await fetchCards();
+      showToast(`${cardIds.length}枚のカードを削除しました。`, 'success');
+      return true;
+    } catch (error) {
+      console.error('カードの一括削除に失敗しました:', error);
+      showToast(error instanceof Error ? error.message : 'カードを一括削除できませんでした。', 'error');
+      return false;
+    }
+  }
+
+  async function handleBulkMoveCards(copyCards: boolean, cardIds: number[]) {
+    if (!user || !targetDeckId || cardIds.length === 0) {
+      showToast('移動先のデッキを選択してください。', 'error');
+      return false;
+    }
+    const resolvedTargetDeckId = targetDeckId === UNASSIGNED_DECK_VALUE ? null : targetDeckId;
+    if (currentDeckId === resolvedTargetDeckId) {
+      showToast('移動先のデッキを選択してください。', 'error');
+      return false;
+    }
+
+    const selectedCards = cards.filter((card) => cardIds.includes(card.id));
+    if (selectedCards.length !== cardIds.length) {
+      showToast('選択したカードを確認できませんでした。画面を更新してください。', 'error');
+      return false;
+    }
+
+    try {
+      if (copyCards) {
+        const { error } = await supabase.from('cards').insert(selectedCards.map((card) => {
+          const { id, ...cardData } = card;
+          void id;
+          return { ...cardData, user_id: user.id, deck_id: resolvedTargetDeckId };
+        }));
+        if (error) throw error;
+      } else {
+        const { error } = await supabase
+          .from('cards')
+          .update({ deck_id: resolvedTargetDeckId })
+          .in('id', cardIds)
+          .eq('user_id', user.id);
+        if (error) throw error;
+      }
+      await Promise.all([fetchMyDecks(user), fetchCards()]);
+      showToast(copyCards ? `${cardIds.length}枚を別デッキへコピーしました。` : `${cardIds.length}枚を別デッキへ移動しました。`, 'success');
+      return true;
+    } catch (error) {
+      console.error('カードの一括デッキ操作に失敗しました:', error);
+      showToast(error instanceof Error ? error.message : 'カードのデッキ操作に失敗しました。', 'error');
+      return false;
+    }
+  }
+
+  async function handleBulkCategoryUpdate(cardIds: number[], category: string) {
+    if (!user) {
+      showToast('カードを一括編集するにはログインが必要です。', 'error');
+      return false;
+    }
+    const normalizedCategory = category.trim();
+    if (!normalizedCategory) {
+      showToast('変更後のカテゴリを入力してください。', 'error');
+      return false;
+    }
+
+    try {
+      const { error } = await supabase
+        .from('cards')
+        .update({ category: normalizedCategory })
+        .in('id', cardIds)
+        .eq('user_id', user.id);
+      if (error) throw error;
+      await fetchCards();
+      showToast(`${cardIds.length}枚のカテゴリを変更しました。`, 'success');
+      return true;
+    } catch (error) {
+      console.error('カードの一括カテゴリ変更に失敗しました:', error);
+      showToast(error instanceof Error ? error.message : 'カテゴリを一括変更できませんでした。', 'error');
+      return false;
     }
   }
 
@@ -830,15 +1352,59 @@ export default function UltimateStudyExperience() {
 
     if (!user) {
       setIsFlipped(false);
+      let interval = currentCard.interval || 1;
+      let efactor = currentCard.efactor || 2.5;
+      let repetition = currentCard.repetition || 0;
+
+      if (quality >= 3) {
+        if (repetition === 0) {
+          interval = 1;
+        } else if (repetition === 1) {
+          interval = 6;
+        } else {
+          interval = Math.round(interval * efactor);
+        }
+        repetition += 1;
+      } else {
+        repetition = 0;
+        interval = 1;
+      }
+
+      efactor = efactor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
+      if (efactor < 1.3) efactor = 1.3;
+
+      const nextReviewDate = new Date();
+      nextReviewDate.setDate(nextReviewDate.getDate() + interval);
+      const progress = {
+        interval,
+        efactor,
+        repetition,
+        next_review_at: nextReviewDate.toISOString(),
+      };
+
+      try {
+        const storedProgress: unknown = JSON.parse(localStorage.getItem('guest_study_progress') || '{}');
+        const nextProgress = storedProgress && typeof storedProgress === 'object'
+          ? storedProgress as Record<string, typeof progress>
+          : {};
+        nextProgress[String(currentCard.id)] = progress;
+        localStorage.setItem('guest_study_progress', JSON.stringify(nextProgress));
+      } catch (error) {
+        console.error('Failed to persist guest study progress:', error);
+      }
+
+      setCards((prev) => prev.map((card) => (
+        card.id === currentCard.id ? { ...card, ...progress } : card
+      )));
       window.setTimeout(() => {
-        setCurrentIndex((prev) => prev + 1);
+        setCurrentIndex((prev) => prev + 1 >= displayCards.length ? displayCards.length : prev + 1);
         studyAnswerInFlightRef.current = false;
       }, 200);
       return;
     }
 
     const nextIndex = currentIndex + 1;
-    const safeNextIndex = nextIndex >= displayCards.length ? 0 : nextIndex;
+    const safeNextIndex = Math.min(nextIndex, displayCards.length);
 
     let interval = currentCard.interval || 1;
     let efactor = currentCard.efactor || 2.5;
@@ -877,9 +1443,25 @@ export default function UltimateStudyExperience() {
       if (error) throw error;
     } catch (error) {
       console.error(error);
-      showToast('学習結果を保存できませんでした。もう一度お試しください。', 'error');
+      enqueueOfflineMutation({
+        id: `review-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        type: 'card.update',
+        cardId: currentCard.id,
+        payload: {
+          interval,
+          efactor,
+          repetition,
+          next_review_at: nextReviewDate.toISOString(),
+        },
+        createdAt: new Date().toISOString(),
+      });
+      setCards((previous) => previous.map((card) => card.id === currentCard.id
+        ? { ...card, interval, efactor, repetition, next_review_at: nextReviewDate.toISOString() }
+        : card));
+      showToast('学習結果をオフライン保存しました。接続時に同期します。', 'info');
       setIsFlipped(false);
       studyAnswerInFlightRef.current = false;
+      setCurrentIndex(safeNextIndex);
       return;
     }
 
@@ -890,7 +1472,15 @@ export default function UltimateStudyExperience() {
 
   async function handleSelectCourse(courseType: 'daily' | 'business') {
     if (!user) return;
-    const initialData = COURSE_PRESETS[courseType].map(card => ({
+    const knownCards = new Set(cards.map((card) => `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`));
+    const initialData = COURSE_PRESETS[courseType]
+      .filter((card) => {
+        const key = `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`;
+        if (knownCards.has(key)) return false;
+        knownCards.add(key);
+        return true;
+      })
+      .map(card => ({
       ...card,
       user_id: user.id,
       interval: 1,
@@ -960,7 +1550,22 @@ export default function UltimateStudyExperience() {
     }
     showToast('🚀 データベースへ一発保存中...', 'info');
 
-    const cardsToInsert = aiPreviewCards.map(c => ({
+    const knownCards = new Set(cards.map((card) => `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`));
+    const uniquePreviewCards = findDuplicateCardValues(aiPreviewCards.map((card) => ({ id: 0, front: card.front, back: card.back })))
+      .filter((card) => {
+        const key = `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}`;
+        if (knownCards.has(key)) return false;
+        knownCards.add(key);
+        return true;
+      })
+      .map((uniqueCard) => aiPreviewCards.find((card) => normalizeCardText(card.front) === normalizeCardText(uniqueCard.front) && normalizeCardText(card.back) === normalizeCardText(uniqueCard.back)))
+      .filter((card): card is PreviewCard => Boolean(card));
+    if (uniquePreviewCards.length === 0) {
+      showToast('保存できる新しいAIカードがありません。', 'info');
+      return;
+    }
+
+    const cardsToInsert = uniquePreviewCards.map(c => ({
       front: c.front.trim(),
       back: c.back.trim(),
       example: c.example.trim() || null,
@@ -1019,6 +1624,10 @@ export default function UltimateStudyExperience() {
         return matchesCategory && matchesSearch && matchesStudyPlan;
       })
       .sort((a, b) => {
+        if (studyPlanCardIds !== null) {
+          return studyPlanCardIds.indexOf(a.id) - studyPlanCardIds.indexOf(b.id);
+        }
+
         const aDue = !a.next_review_at || new Date(a.next_review_at).getTime() <= now ? 0 : 1;
         const bDue = !b.next_review_at || new Date(b.next_review_at).getTime() <= now ? 0 : 1;
 
@@ -1032,20 +1641,92 @@ export default function UltimateStudyExperience() {
       });
   }, [cards, selectedCategory, searchQuery, studyPlanCardIds]);
 
-  function startLearningPlan(cardIds: number[]) {
+  useEffect(() => {
+    if (loading || !isHydrated || hasRestoredStudySessionRef.current) return;
+    hasRestoredStudySessionRef.current = true;
+
+    try {
+      const stored = JSON.parse(localStorage.getItem(STUDY_SESSION_STORAGE_KEY) || 'null') as Partial<StudySessionSnapshot> | null;
+      if (!stored || !Array.isArray(stored.cardIds)) return;
+
+      const availableCardIds = new Set(cards.map((card) => card.id));
+      const cardIds = stored.cardIds.filter((cardId) => availableCardIds.has(cardId));
+      if (cardIds.length === 0) {
+        localStorage.removeItem(STUDY_SESSION_STORAGE_KEY);
+        return;
+      }
+
+      const index = Number.isInteger(stored.index) ? Math.max(0, Math.min(Number(stored.index), cardIds.length - 1)) : 0;
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setResumeSession({
+        cardIds,
+        index,
+        selectedCategory: typeof stored.selectedCategory === 'string' ? stored.selectedCategory : 'All',
+        searchQuery: typeof stored.searchQuery === 'string' ? stored.searchQuery : '',
+        updatedAt: typeof stored.updatedAt === 'string' ? stored.updatedAt : new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('学習セッションを復元できませんでした:', error);
+      localStorage.removeItem(STUDY_SESSION_STORAGE_KEY);
+    }
+  }, [cards, isHydrated, loading]);
+
+  useEffect(() => {
+    if (activeTab !== 'study' || loading || displayCards.length === 0) return;
+    if (currentIndex >= displayCards.length) {
+      localStorage.removeItem(STUDY_SESSION_STORAGE_KEY);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setResumeSession(null);
+      return;
+    }
+
+    const snapshot: StudySessionSnapshot = {
+      cardIds: displayCards.map((card) => card.id),
+      index: currentIndex,
+      selectedCategory,
+      searchQuery,
+      updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(STUDY_SESSION_STORAGE_KEY, JSON.stringify(snapshot));
+    setResumeSession(snapshot);
+  }, [activeTab, loading, displayCards, currentIndex, selectedCategory, searchQuery]);
+
+  function startLearningPlan(cardIds: number[], category?: string) {
     if (cardIds.length === 0) return;
+    localStorage.removeItem(STUDY_SESSION_STORAGE_KEY);
+    setResumeSession(null);
     setStudyPlanCardIds(cardIds);
-    setSelectedCategory('All');
+    setPersonalizedStudyCategory(category && category !== 'All' ? category : null);
+    setSelectedCategory(category && category !== 'All' ? category : 'All');
     setSearchQuery('');
     setCurrentIndex(0);
     setIsFlipped(false);
     setActiveTab('study');
   }
 
+  function resumeStudySession() {
+    if (!resumeSession) return;
+    setStudyPlanCardIds(resumeSession.cardIds);
+    setSelectedCategory(resumeSession.selectedCategory);
+    setPersonalizedStudyCategory(resumeSession.selectedCategory === 'All' ? null : resumeSession.selectedCategory);
+    setSearchQuery(resumeSession.searchQuery);
+    setCurrentIndex(resumeSession.index);
+    setIsFlipped(false);
+    setActiveTab('study');
+  }
+
   function clearStudyPlan() {
     setStudyPlanCardIds(null);
+    setPersonalizedStudyCategory(null);
     setCurrentIndex(0);
     setIsFlipped(false);
+    localStorage.removeItem(STUDY_SESSION_STORAGE_KEY);
+    setResumeSession(null);
+  }
+
+  function finishStudyPlan() {
+    clearStudyPlan();
+    setActiveTab('home');
   }
 
   const handleStudyShortcut = useEffectEvent((quality: number) => {
@@ -1078,15 +1759,30 @@ export default function UltimateStudyExperience() {
     if ('speechSynthesis' in window) {
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = /^[A-Za-z0-9\s,.:?!'"-]+$/.test(text) ? 'en-US' : 'ja-JP';
+      const playbackRate = Number.parseFloat(audioSpeed);
+      utterance.rate = Number.isFinite(playbackRate) ? playbackRate : 1;
       window.speechSynthesis.cancel();
       window.speechSynthesis.speak(utterance);
     }
   }
 
-  const restartQuizForCurrentCards = useEffectEvent(() => startQuiz());
+  const autoSpeakCardBack = useEffectEvent(() => {
+    const back = displayCards[currentIndex]?.back;
+    if (back) speak(back);
+  });
 
   useEffect(() => {
-    if (activeTab === 'test') restartQuizForCurrentCards();
+    if (isAutoPlay && activeTab === 'study' && isFlipped) autoSpeakCardBack();
+  }, [activeTab, currentIndex, isAutoPlay, isFlipped]);
+
+  const restartQuizForCurrentCards = useEffectEvent(() => startQuiz());
+  const completeQuizMission = useEffectEvent(() => incrementMissionProgress('test'));
+
+  useEffect(() => {
+    if (activeTab === 'test') {
+      completeQuizMission();
+      restartQuizForCurrentCards();
+    }
   }, [activeTab, cards]);
 
   function startPronunciationAnalysis() {
@@ -1145,6 +1841,11 @@ export default function UltimateStudyExperience() {
     const trimmedFront = newFront.trim();
     const trimmedBack = newBack.trim();
     if (!trimmedFront || !trimmedBack) return;
+    const key = `${normalizeCardText(trimmedFront)}\u0000${normalizeCardText(trimmedBack)}`;
+    if (cards.some((card) => `${normalizeCardText(card.front)}\u0000${normalizeCardText(card.back)}` === key)) {
+      showToast('同じ表面・裏面のカードがすでに登録されています。', 'info');
+      return;
+    }
 
     try {
       const { error } = await supabase.from('cards').insert([
@@ -1169,7 +1870,40 @@ export default function UltimateStudyExperience() {
       } else {
         showToast('カードの追加に失敗しました。', 'error');
       }
-    } catch { showToast('追加に失敗しました。', 'error'); }
+    } catch {
+      enqueueOfflineMutation({
+        id: `insert-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        type: 'card.insert',
+        payload: {
+          front: trimmedFront,
+          back: trimmedBack,
+          example: newExample.trim() || null,
+          category: newCategory.trim() || 'General',
+          user_id: user.id,
+          is_public: newIsPublic,
+          deck_id: currentDeckId,
+          interval: 1,
+          next_review_at: new Date().toISOString(),
+        },
+        createdAt: new Date().toISOString(),
+      });
+      setCards((previous) => [...previous, {
+        id: -Date.now(),
+        front: trimmedFront,
+        back: trimmedBack,
+        example: newExample.trim() || null,
+        category: newCategory.trim() || 'General',
+        user_id: user.id,
+        is_public: newIsPublic,
+        deck_id: currentDeckId,
+        interval: 1,
+        next_review_at: new Date().toISOString(),
+      }]);
+      setNewFront('');
+      setNewBack('');
+      setNewExample('');
+      showToast('オフライン保存しました。接続時に同期します。', 'info');
+    }
   }
 
   function startEditing(card: Card) {
@@ -1210,9 +1944,25 @@ export default function UltimateStudyExperience() {
         showToast('カードを更新しました', 'success');
         fetchCards();
       } else {
-        showToast('カードの更新に失敗しました。', 'error');
+        enqueueOfflineMutation({
+          id: `update-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          type: 'card.update',
+          cardId: id,
+          payload: { front, back, example: editExample.trim() || null, category: editCategory.trim() || 'General', is_public: editIsPublic },
+          createdAt: new Date().toISOString(),
+        });
+        showToast('カードの更新をオフライン保存しました。接続時に同期します。', 'info');
       }
-    } catch { showToast('更新に失敗しました。', 'error'); }
+    } catch {
+      enqueueOfflineMutation({
+        id: `update-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        type: 'card.update',
+        cardId: id,
+        payload: { front, back, example: editExample.trim() || null, category: editCategory.trim() || 'General', is_public: editIsPublic },
+        createdAt: new Date().toISOString(),
+      });
+      showToast('カードの更新をオフライン保存しました。接続時に同期します。', 'info');
+    }
   }
 
   async function handleDeleteCard(id: number) {
@@ -1221,15 +1971,52 @@ export default function UltimateStudyExperience() {
       return;
     }
 
+    const deletedCard = cards.find((card) => card.id === id);
     if (!confirm('このカードを削除しますか？')) return;
     try {
-      const { error } = await supabase.from('cards').delete().eq('id', id);
+      const { error } = await supabase.from('cards').delete().eq('id', id).eq('user_id', user.id);
       if (error) throw error;
+      setUndoDeletedCard(deletedCard || null);
+      setCards((previous) => previous.filter((card) => card.id !== id));
       showToast('カードを削除しました', 'success');
       fetchCards();
     } catch (error) {
       console.error('カードの削除に失敗しました:', error);
-      showToast('削除に失敗しました。', 'error');
+      if (deletedCard) setUndoDeletedCard(deletedCard);
+      setCards((previous) => previous.filter((card) => card.id !== id));
+      enqueueOfflineMutation({
+        id: `delete-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        type: 'card.delete',
+        cardId: id,
+        createdAt: new Date().toISOString(),
+      });
+      showToast('カードをオフライン削除しました。接続時に同期します。', 'info');
+    }
+  }
+
+  async function undoDeleteCard() {
+    if (!undoDeletedCard || !user) return;
+    const { id, user_id, ...cardData } = undoDeletedCard;
+    void id;
+    void user_id;
+    try {
+      const { data, error } = await supabase
+        .from('cards')
+        .insert([{ ...cardData, user_id: user.id, deck_id: undoDeletedCard.deck_id ?? null }])
+        .select('*')
+        .single();
+      if (error) throw error;
+      if (data) setCards((previous) => [...previous, data as Card]);
+      for (const mutation of readOfflineMutations()) {
+        if (mutation.type === 'card.delete' && mutation.cardId === undoDeletedCard.id) {
+          clearOfflineMutation(mutation.id);
+        }
+      }
+      setUndoDeletedCard(null);
+      showToast('カードの削除を取り消しました。', 'success');
+    } catch (error) {
+      console.error('Failed to undo card deletion:', error);
+      showToast('削除の取り消しに失敗しました。', 'error');
     }
   }
 
@@ -1330,16 +2117,21 @@ export default function UltimateStudyExperience() {
       {activeTab === 'home' && (
         <HomeTabContent
           user={user}
+          resumeSession={resumeSession}
+          resumeStudySession={resumeStudySession}
           userHobby={userHobby}
           streak={streak}
           dailyGoal={dailyGoal}
           dailyMissions={dailyMissions}
           cards={cards}
+          studyPlan={adaptiveStudyPlan}
+          quizAttempts={quizAttempts}
           subContainerClass={subContainerClass}
           innerBoxClass={innerBoxClass}
           setActiveTab={setActiveTab}
           setSelectedCategory={setSelectedCategory}
           startLearningPlan={startLearningPlan}
+          onAddPresetDeck={handleAddPresetDeck}
           quickQuizCard={quickQuizCard}
           quickQuizStatus={quickQuizStatus}
           quickQuizOptions={quickQuizOptions}
@@ -1349,9 +2141,6 @@ export default function UltimateStudyExperience() {
           speak={speak}
           setQuickQuizStatus={setQuickQuizStatus}
           PRESET_DECKS={PRESET_DECKS}
-          setCards={setCards}
-          setCurrentIndex={setCurrentIndex}
-          showToast={showToast}
         />
       )}
       {activeTab === 'study' && (
@@ -1380,7 +2169,11 @@ export default function UltimateStudyExperience() {
           pronunciationScore={pronunciationScore}
           handleResponse={handleResponse}
           isStudyPlan={studyPlanCardIds !== null}
+          studyPlanLabel={personalizedStudyCategory
+            ? `苦手カテゴリ集中復習: ${personalizedStudyCategory}`
+            : '今日の学習プランを実行中'}
           clearStudyPlan={clearStudyPlan}
+          finishStudyPlan={finishStudyPlan}
         />
       )}
 
@@ -1394,6 +2187,7 @@ export default function UltimateStudyExperience() {
           setQuizMode={setQuizMode}
           quizIndex={quizIndex}
           quizScore={quizScore}
+          quizWrongCardIds={quizWrongCardIds}
           quizOptions={quizOptions}
           quizSelected={quizSelected}
           typingAnswer={typingAnswer}
@@ -1406,6 +2200,7 @@ export default function UltimateStudyExperience() {
           handleChoice4Answer={handleChoice4Answer}
           handleTypingSubmit={handleTypingSubmit}
           handleBooleanAnswer={handleBooleanAnswer}
+          onReviewWrongCards={startLearningPlan}
         />
       )}
 
@@ -1426,6 +2221,8 @@ export default function UltimateStudyExperience() {
           targetDeckId={targetDeckId}
           setTargetDeckId={setTargetDeckId}
           moveCardsToDeck={moveCardsToDeck}
+          handleUpdateDeck={handleUpdateDeck}
+          handleDeleteDeck={handleDeleteDeck}
           subContainerClass={subContainerClass}
           inputBgClass={inputBgClass}
           cardClass={cardClass}
@@ -1442,6 +2239,7 @@ export default function UltimateStudyExperience() {
           handleExcludePreviewCard={handleExcludePreviewCard}
           handleUpdatePreviewField={handleUpdatePreviewField}
           handleCSVImport={handleCSVImport}
+          handleCSVExport={handleCSVExport}
           newFront={newFront}
           setNewFront={setNewFront}
           newBack={newBack}
@@ -1469,6 +2267,10 @@ export default function UltimateStudyExperience() {
           handleUpdateCard={handleUpdateCard}
           setEditingCardId={setEditingCardId}
           handleDeleteCard={handleDeleteCard}
+          canManageCards={Boolean(user)}
+          onBulkDelete={handleBulkDeleteCards}
+          onBulkMove={handleBulkMoveCards}
+          onBulkCategoryUpdate={handleBulkCategoryUpdate}
           toggleCardPublic={toggleCardPublic}
           handleShareDeck={handleShareDeck}
           onExplainCard={handleExplainCard}
@@ -1501,12 +2303,19 @@ export default function UltimateStudyExperience() {
           mastery={mastery}
           mainTabMasteredCards={mainTabMasteredCards}
           deckProgress={deckProgress}
+          studyPlan={adaptiveStudyPlan}
+          quizAttempts={quizAttempts}
+          quizSyncStatus={quizHistorySyncStatus}
+          onReviewWrongCards={startLearningPlan}
         />
       )}
 
       {/* フッター */}
       <footer className={`py-4 text-center text-[9px] border-t font-mono font-bold tracking-widest ${isDark ? 'bg-slate-900 border-slate-800 text-slate-600' : 'bg-white border-slate-200 text-slate-400'}`}>
         FLIP-N ULTIMATE // POWERED BY NOBUHIRO SYSTEM
+        {offlineQueueCount > 0 && (
+          <span className="ml-2 text-blue-500">{' // OFFLINE '}{offlineQueueCount}件同期待ち</span>
+        )}
       </footer>
 
       {/* トースト通知 */}
@@ -1520,6 +2329,11 @@ export default function UltimateStudyExperience() {
           {toastType === 'error' && <svg className="w-4 h-4 text-red-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>}
           {toastType === 'info' && <svg className="w-4 h-4 text-blue-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>}
           <span className="whitespace-pre-wrap break-words">{toastMessage}</span>
+          {undoDeletedCard && (
+            <button type="button" onClick={() => void undoDeleteCard()} className="shrink-0 rounded-lg border border-white/20 px-2 py-1 text-[10px] font-bold text-white hover:bg-white/10">
+              元に戻す
+            </button>
+          )}
         </motion.div>
       )}
 
@@ -1559,6 +2373,8 @@ export default function UltimateStudyExperience() {
           avatarUrl={avatarUrl}
           setAvatarUrl={setAvatarUrl}
           onSave={() => handleSaveProfile(setUser)}
+          onResetPassword={(email) => handleResetPassword(email)}
+          onDeleteAccount={handleDeleteAccount}
         />
       )}
 
@@ -1572,6 +2388,10 @@ export default function UltimateStudyExperience() {
           setAudioSpeed={setAudioSpeed}
           testTimer={testTimer}
           setTestTimer={setTestTimer}
+          reminderEnabled={reminderEnabled}
+          setReminderEnabled={setReminderEnabled}
+          reminderTime={reminderTime}
+          setReminderTime={setReminderTime}
           setIsSettingsOpen={setIsSettingsOpen}
           handleSaveSettings={handleSaveSettings}
         />

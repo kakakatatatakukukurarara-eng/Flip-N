@@ -13,6 +13,7 @@ interface QuizContainerProps {
     setQuizMode: (mode: QuizMode) => void;
     quizIndex: number;
     quizScore: number;
+    quizWrongCardIds: number[];
     quizOptions: string[];
     quizSelected: string | null;
     typingAnswer: string;
@@ -25,6 +26,7 @@ interface QuizContainerProps {
     handleChoice4Answer: (option: string) => void;
     handleTypingSubmit: (answer: string) => void;
     handleBooleanAnswer: (choice: 'yes' | 'no') => void;
+    onReviewWrongCards: (cardIds: number[]) => void;
 }
 
 export default function QuizContainer({
@@ -35,6 +37,7 @@ export default function QuizContainer({
     setQuizMode,
     quizIndex,
     quizScore,
+    quizWrongCardIds,
     quizOptions,
     quizSelected,
     typingAnswer,
@@ -47,6 +50,7 @@ export default function QuizContainer({
     handleChoice4Answer,
     handleTypingSubmit,
     handleBooleanAnswer,
+    onReviewWrongCards,
 }: QuizContainerProps) {
 
     const subContainerClass = isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-100 shadow-xl shadow-slate-200/30 rounded-3xl';
@@ -67,6 +71,8 @@ export default function QuizContainer({
 
     const maxSeconds = parseInt(testTimer, 10) || 10;
     const timerPercentage = testTimer !== 'none' && maxSeconds > 0 ? (timeLeft / maxSeconds) * 100 : 0;
+    const accuracy = cards.length > 0 ? Math.round((quizScore / cards.length) * 100) : 0;
+    const wrongCards = cards.filter((card) => quizWrongCardIds.includes(card.id));
 
     if (!cards || cards.length < 4) {
         return (
@@ -106,11 +112,60 @@ export default function QuizContainer({
 
             {quizIndex >= cards.length ? (
                 /* 🏆 テスト完了画面 */
-                <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} className={`w-full p-8 text-center border ${subContainerClass}`}>
-                    <span className="text-xl block mb-2 text-amber-400">✦</span>
-                    <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 mb-0.5">Quiz Completed</h4>
-                    <p className="text-xs font-mono font-bold text-slate-400 mb-5">SCORE: {quizScore} / {cards.length}</p>
-                    <button onClick={startQuiz} className="px-5 py-2.5 bg-slate-800 text-white rounded-xl text-xs font-bold tracking-tight hover:bg-slate-700 transition-all">Try Again</button>
+                <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className={`w-full overflow-hidden rounded-3xl border text-center ${subContainerClass}`}>
+                    <div className="border-b border-slate-200/70 px-6 py-7 dark:border-slate-800">
+                        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/10 text-2xl">✦</span>
+                        <p className="mt-3 text-[10px] font-bold tracking-[0.18em] text-amber-500">QUIZ COMPLETED</p>
+                        <h4 className="mt-1 text-2xl font-black text-slate-800 dark:text-slate-100">
+                            {accuracy >= 80 ? 'よくできました！' : accuracy >= 50 ? 'あと少しで定着です' : '復習してもう一度'}
+                        </h4>
+                        <p className="mt-2 text-xs text-slate-500">{cards.length}問中 {quizScore}問正解</p>
+                    </div>
+
+                    <div className="grid grid-cols-2 divide-x divide-slate-200/70 border-b border-slate-200/70 dark:divide-slate-800 dark:border-slate-800">
+                        <div className="px-4 py-5">
+                            <p className="text-[9px] font-bold tracking-wider text-slate-500">正答率</p>
+                            <p className={`mt-1 text-3xl font-black ${accuracy >= 80 ? 'text-emerald-500' : accuracy >= 50 ? 'text-amber-500' : 'text-rose-500'}`}>{accuracy}%</p>
+                        </div>
+                        <div className="px-4 py-5">
+                            <p className="text-[9px] font-bold tracking-wider text-slate-500">苦手カード</p>
+                            <p className="mt-1 text-3xl font-black text-rose-500">{wrongCards.length}</p>
+                        </div>
+                    </div>
+
+                    {wrongCards.length > 0 ? (
+                        <div className="px-5 py-5 text-left">
+                            <p className="text-xs font-bold text-slate-700 dark:text-slate-200">今回の苦手カード</p>
+                            <div className="mt-3 space-y-2">
+                                {wrongCards.slice(0, 5).map((card) => (
+                                    <div key={card.id} className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-slate-200/70 px-3 py-2.5 dark:border-slate-800">
+                                        <div className="min-w-0">
+                                            <p className="truncate text-xs font-bold">{card.front}</p>
+                                            <p className="mt-0.5 truncate text-[10px] text-slate-500">{card.back}</p>
+                                        </div>
+                                        <span className="shrink-0 rounded-full bg-rose-500/10 px-2 py-1 text-[9px] font-bold text-rose-500">復習候補</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    ) : (
+                        <p className="px-5 py-5 text-xs font-bold text-emerald-500">今回の苦手カードはありません！</p>
+                    )}
+
+                    <div className="flex flex-col gap-2 px-5 pb-6 sm:flex-row">
+                        {wrongCards.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={() => onReviewWrongCards(wrongCards.map((card) => card.id))}
+                                className="min-h-12 flex-1 rounded-xl border border-rose-500/30 text-xs font-bold text-rose-500 transition hover:bg-rose-500/10"
+                            >
+                                苦手カードを復習する
+                            </button>
+                        )}
+                        <button onClick={startQuiz} className="min-h-12 flex-1 rounded-xl bg-slate-800 px-5 text-xs font-bold text-white transition hover:bg-slate-700">
+                            もう一度挑戦する
+                        </button>
+                    </div>
                 </motion.div>
             ) : (
                 <div className="w-full space-y-5">

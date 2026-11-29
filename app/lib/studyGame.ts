@@ -88,3 +88,75 @@ export function buildStudyLogsMap(logs: Record<string, number>) {
     return acc;
   }, {});
 }
+
+export interface StudyCardSummary {
+  id: number;
+  front: string;
+  back: string;
+  category: string;
+}
+
+export interface StudyAttemptSummary {
+  cardId: number;
+  isCorrect: boolean;
+  answeredAt: string;
+}
+
+export interface WeakCardSummary {
+  cardId: number;
+  front: string;
+  back: string;
+  category: string;
+  wrongCount: number;
+  accuracy: number;
+}
+
+export function summarizeWeakCards(
+  cards: StudyCardSummary[],
+  attempts: StudyAttemptSummary[],
+  limit = 5,
+): WeakCardSummary[] {
+  return cards
+    .map((card) => {
+      const cardAttempts = attempts.filter((attempt) => attempt.cardId === card.id);
+      const wrongCount = cardAttempts.filter((attempt) => !attempt.isCorrect).length;
+      const accuracy = cardAttempts.length === 0
+        ? 0
+        : Math.round((wrongCount / cardAttempts.length) * 100);
+
+      return {
+        cardId: card.id,
+        front: card.front,
+        back: card.back,
+        category: card.category,
+        wrongCount,
+        accuracy,
+      };
+    })
+    .sort((left, right) => (
+      right.wrongCount - left.wrongCount ||
+      left.accuracy - right.accuracy ||
+      left.cardId - right.cardId
+    ))
+    .slice(0, Math.max(0, limit));
+}
+
+export function buildReviewPlanFromWrongAnswers(
+  cards: StudyCardSummary[],
+  attempts: StudyAttemptSummary[],
+) {
+  const wrongCounts = new Map<number, number>();
+
+  for (const attempt of attempts) {
+    if (!attempt.isCorrect) {
+      wrongCounts.set(attempt.cardId, (wrongCounts.get(attempt.cardId) ?? 0) + 1);
+    }
+  }
+
+  return [...cards]
+    .sort((left, right) => (
+      (wrongCounts.get(right.id) ?? 0) - (wrongCounts.get(left.id) ?? 0) ||
+      left.id - right.id
+    ))
+    .map((card) => card.id);
+}

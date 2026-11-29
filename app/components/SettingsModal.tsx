@@ -10,6 +10,10 @@ interface SettingsModalProps {
   setAudioSpeed: (val: string) => void;
   testTimer: string;
   setTestTimer: (val: string) => void;
+  reminderEnabled: boolean;
+  setReminderEnabled: (val: boolean) => void;
+  reminderTime: string;
+  setReminderTime: (val: string) => void;
   setIsSettingsOpen: (val: boolean) => void;
   handleSaveSettings: () => Promise<void>;
 }
@@ -22,6 +26,10 @@ export default function SettingsModal({
   setAudioSpeed,
   testTimer,
   setTestTimer,
+  reminderEnabled,
+  setReminderEnabled,
+  reminderTime,
+  setReminderTime,
   setIsSettingsOpen,
   handleSaveSettings,
 }: SettingsModalProps) {
@@ -84,6 +92,36 @@ export default function SettingsModal({
               isDark={isDark}
               className="w-40 shrink-0"
             />
+          </div>
+
+          <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className={`text-sm font-bold ${isDark ? 'text-white' : 'text-slate-800'}`}>復習リマインダー</p>
+                <p className={`mt-1 text-[10px] ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                  ログイン中はアプリを閉じていても、復習カードがある日に通知します
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-pressed={reminderEnabled}
+                onClick={() => setReminderEnabled(!reminderEnabled)}
+                className={`h-6 w-11 shrink-0 rounded-full relative transition-colors shadow-inner ${reminderEnabled ? 'bg-blue-600' : isDark ? 'bg-slate-700' : 'bg-slate-200'}`}
+              >
+                <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-all ${reminderEnabled ? 'right-1' : 'left-1'}`}></span>
+              </button>
+            </div>
+            {reminderEnabled && (
+              <label className="mt-3 flex items-center justify-between gap-3 text-xs">
+                <span className={isDark ? 'text-slate-300' : 'text-slate-600'}>通知時刻</span>
+                <input
+                  type="time"
+                  value={reminderTime}
+                  onChange={(event) => setReminderTime(event.target.value)}
+                  className={`rounded-lg border px-3 py-2 text-sm ${isDark ? 'border-slate-700 bg-slate-950 text-slate-100' : 'border-slate-200 bg-slate-50 text-slate-800'}`}
+                />
+              </label>
+            )}
           </div>
         </div>
 

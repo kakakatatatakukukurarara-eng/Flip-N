@@ -105,6 +105,51 @@ export function useAuth(supabase: SupabaseClientMinimal, showToast: ShowToastFn)
         setActiveTab('study');
     };
 
+    const handleResetPassword = async (emailOverride?: string) => {
+        const auth = ensureAuthReady();
+        if (!auth || !auth.resetPasswordForEmail) {
+            showToast('パスワード再設定機能を利用できません。', 'error');
+            return;
+        }
+        const targetEmail = (emailOverride || email).trim();
+        if (!targetEmail) {
+            showToast('再設定メールの宛先を入力してください。', 'error');
+            return;
+        }
+        const { error } = await auth.resetPasswordForEmail(targetEmail, {
+            redirectTo: getAuthRedirectUrl(),
+        });
+        if (error) {
+            showToast(error.message, 'error');
+            return;
+        }
+        showToast('パスワード再設定メールを送信しました。', 'success');
+    };
+
+    const handleDeleteAccount = async () => {
+        const auth = ensureAuthReady();
+        if (!auth) return;
+        const { data: { session }, error } = await supabase.auth!.getSession();
+        if (error || !session?.access_token) {
+            showToast('再度ログインしてからアカウントを削除してください。', 'error');
+            return;
+        }
+        const response = await fetch('/api/account/delete', {
+            method: 'DELETE',
+            headers: {
+                Authorization: `Bearer ${session.access_token}`,
+            },
+        });
+        const result = await response.json() as { error?: string };
+        if (!response.ok) {
+            showToast(result.error || 'アカウントを削除できませんでした。', 'error');
+            return;
+        }
+        await auth.signOut({ scope: 'local' });
+        showToast('アカウントと関連データを削除しました。', 'success');
+        setAuthMode(null);
+    };
+
     return {
         authMode,
         setAuthMode,
@@ -115,5 +160,7 @@ export function useAuth(supabase: SupabaseClientMinimal, showToast: ShowToastFn)
         handleAuth,
         handleOAuthLogin,
         handleLogout,
+        handleResetPassword,
+        handleDeleteAccount,
     };
 }

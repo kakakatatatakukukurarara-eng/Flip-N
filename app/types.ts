@@ -43,6 +43,25 @@ export interface User {
   displayName?: string;
 }
 
+export type QuizMode = 'choice4' | 'typing' | 'boolean';
+
+export interface QuizAnswerInput {
+  cardId: number;
+  front: string;
+  back: string;
+  category: string;
+  mode: QuizMode;
+  question: string;
+  userAnswer: string;
+  correctAnswer: string;
+  isCorrect: boolean;
+}
+
+export interface QuizAttempt extends QuizAnswerInput {
+  id: string;
+  answeredAt: string;
+}
+
 export type PreviewCard = {
   front: string;
   back: string;
@@ -56,7 +75,7 @@ export type SupabaseQueryBuilder = any;
 export type SupabaseClientMinimal = {
   from: (table: string) => SupabaseQueryBuilder;
   auth?: {
-    getSession: () => Promise<{ data: { session: { user?: User } | null }; error: Error | null }>;
+    getSession: () => Promise<{ data: { session: { user?: User; access_token?: string } | null }; error: Error | null }>;
     onAuthStateChange: (callback: (event: string, session: { user?: User } | null) => void) => { data: { subscription: { unsubscribe: () => void } } };
     signUp: (payload: {
       email: string;
@@ -66,6 +85,8 @@ export type SupabaseClientMinimal = {
     signInWithPassword: (payload: { email: string; password: string }) => Promise<{ error: Error | null }>;
     signInWithOAuth: (payload: { provider: 'google' | 'github'; options?: { redirectTo?: string } }) => Promise<{ error: Error | null }>;
     signOut: (options?: { scope?: 'local' | 'global' }) => Promise<{ error: Error | null }>;
+    resetPasswordForEmail?: (email: string, options?: { redirectTo?: string }) => Promise<{ error: Error | null }>;
+    updateUser?: (attributes: { password?: string }) => Promise<{ error: Error | null }>;
   };
 };
 

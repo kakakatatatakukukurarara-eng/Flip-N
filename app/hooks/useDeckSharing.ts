@@ -30,6 +30,10 @@ export function useDeckSharing<T extends DeckCard>(
       showToast('共有するにはログインが必要です', 'error');
       return;
     }
+    if (cards.length === 0) {
+      showToast('共有するカードがありません', 'error');
+      return;
+    }
 
     showToast('共有URLを生成中...', 'info');
 
@@ -69,7 +73,11 @@ export function useDeckSharing<T extends DeckCard>(
       if (cardsError) throw cardsError;
 
       const shareUrl = `${window.location.origin}?deck_id=${deckData.id}`;
-      await navigator.clipboard.writeText(shareUrl);
+      try {
+        await navigator.clipboard?.writeText(shareUrl);
+      } catch {
+        window.prompt('共有URLをコピーしてください', shareUrl);
+      }
 
       showToast('共有URLをコピーしました！SNSに貼り付けよう！', 'success');
     } catch (error: unknown) {
@@ -113,21 +121,66 @@ export function useDeckSharing<T extends DeckCard>(
       );
 
       if (confirmImport) {
-        const cardValues = sharedCards.map((c: DeckCard) => ({
-          front: c.front,
-          back: c.back,
-          example: c.example,
-          category: c.category || 'Shared',
-          user_id: user?.id,
-          deck_id: currentDeckId,
-          interval: 1,
-          efactor: 2.5,
-          repetition: 0,
-          is_public: false,
-          next_review_at: new Date().toISOString(),
-        }));
+        const normalize = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+        const knownCards = new Set(cards.map((card) => `${normalize(card.front)}\u0000${normalize(card.back)}`));
+        if (user) {
+          const existingCardsQuery = supabase.from('cards') as unknown as {
+            select: (columns: string) => {
+              eq: (column: string, value: string) => Promise<{ data: DeckCard[] | null; error: Error | null }>;
+            };
+          };
+          const { data: existingCards, error: existingError } = await existingCardsQuery
+            .select('front, back')
+            .eq('user_id', user.id);
+          if (existingError) throw existingError;
+          for (const card of existingCards || []) knownCards.add(`${normalize(card.front)}\u0000${normalize(card.back)}`);
+        }
+        const uniqueSharedCards = sharedCards.filter((card) => {
+          const key = `${normalize(card.front)}\u0000${normalize(card.back)}`;
+          if (knownCards.has(key)) return false;
+          knownCards.add(key);
+          return true;
+        });
+
+        if (uniqueSharedCards.length === 0) {
+          showToast('共有デッキのカードはすべて登録済みです。', 'info');
+          return;
+        }
 
         if (user) {
+          const deckQuery = supabase.from('decks') as unknown as {
+            insert: (values: unknown[]) => {
+              select: () => {
+                single: () => Promise<{ data: { id: string } | null; error: Error | null }>;
+              };
+            };
+          };
+          const { data: importedDeck, error: deckCreateError } = await deckQuery
+            .insert([{
+              user_id: user.id,
+              title: deck.title,
+              description: deck.description || '共有デッキからインポート',
+              is_public: false,
+            }])
+            .select()
+            .single();
+          if (deckCreateError) throw deckCreateError;
+          if (!importedDeck?.id) throw new Error('インポート先のデッキを作成できませんでした');
+
+          const cardValues = uniqueSharedCards.map((c: DeckCard) => ({
+            front: c.front,
+            back: c.back,
+            example: c.example,
+            category: c.category || 'Shared',
+            user_id: user.id,
+            deck_id: importedDeck.id,
+            interval: 1,
+            efactor: 2.5,
+            repetition: 0,
+            is_public: false,
+            next_review_at: new Date().toISOString(),
+          }));
+
           const { data: importedCards, error } = await supabase
             .from('cards')
             .insert(cardValues)
@@ -142,7 +195,19 @@ export function useDeckSharing<T extends DeckCard>(
           });
         } else {
           const baseId = Math.max(Date.now(), ...cards.map((card) => card.id + 1));
-          const importedCards = cardValues.map((card, index) => ({ ...card, id: baseId + index }) as unknown as T);
+          const importedCards = uniqueSharedCards.map((card, index) => ({
+            id: baseId + index,
+            front: card.front,
+            back: card.back,
+            example: card.example,
+            category: card.category || 'Shared',
+            interval: 1,
+            efactor: 2.5,
+            repetition: 0,
+            is_public: false,
+            next_review_at: new Date().toISOString(),
+            deck_id: null,
+          }) as unknown as T);
           const storedCards = JSON.parse(localStorage.getItem('guest_shared_cards') || '[]') as T[];
           localStorage.setItem('guest_shared_cards', JSON.stringify([...storedCards, ...importedCards]));
           setCards((prev) => [...prev, ...importedCards]);

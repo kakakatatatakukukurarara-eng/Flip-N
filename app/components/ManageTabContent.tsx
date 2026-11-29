@@ -1,6 +1,7 @@
 import React from 'react';
 import type { Card, PreviewCard } from '../types';
 import type { Deck } from '../types';
+import { findDuplicateCardIds } from '../lib/cardManagement';
 import StyledSelect from './StyledSelect';
 
 interface ManageTabContentProps {
@@ -18,6 +19,8 @@ interface ManageTabContentProps {
   targetDeckId: string | null;
   setTargetDeckId: (id: string | null) => void;
   moveCardsToDeck: (copyCards: boolean) => void;
+  handleUpdateDeck: (deckId: string, title: string, description: string, isPublic: boolean) => void | Promise<void>;
+  handleDeleteDeck: (deckId: string) => void | Promise<void>;
   subContainerClass: string;
   inputBgClass: string;
   cardClass: string;
@@ -34,6 +37,7 @@ interface ManageTabContentProps {
   handleExcludePreviewCard: (index: number) => void;
   handleUpdatePreviewField: (index: number, field: 'front' | 'back' | 'example', value: string) => void;
   handleCSVImport: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleCSVExport: () => void;
   newFront: string;
   setNewFront: (value: string) => void;
   newBack: string;
@@ -61,6 +65,10 @@ interface ManageTabContentProps {
   handleUpdateCard: (id: number) => void;
   setEditingCardId: (value: number | null) => void;
   handleDeleteCard: (id: number) => void;
+  canManageCards: boolean;
+  onBulkDelete: (cardIds: number[]) => Promise<boolean>;
+  onBulkMove: (copyCards: boolean, cardIds: number[]) => Promise<boolean>;
+  onBulkCategoryUpdate: (cardIds: number[], category: string) => Promise<boolean>;
   toggleCardPublic: (id: number, currentStatus: boolean) => void | Promise<void>;
   handleShareDeck: (title: string, description: string) => void;
   onExplainCard: (card: Card) => void;
@@ -81,6 +89,8 @@ export default function ManageTabContent({
   targetDeckId,
   setTargetDeckId,
   moveCardsToDeck,
+  handleUpdateDeck,
+  handleDeleteDeck,
   subContainerClass,
   inputBgClass,
   cardClass,
@@ -97,6 +107,7 @@ export default function ManageTabContent({
   handleExcludePreviewCard,
   handleUpdatePreviewField,
   handleCSVImport,
+  handleCSVExport,
   newFront,
   setNewFront,
   newBack,
@@ -124,10 +135,24 @@ export default function ManageTabContent({
   handleUpdateCard,
   setEditingCardId,
   handleDeleteCard,
+  canManageCards,
+  onBulkDelete,
+  onBulkMove,
+  onBulkCategoryUpdate,
   toggleCardPublic,
   handleShareDeck,
   onExplainCard,
 }: ManageTabContentProps) {
+  const [selectedCardIds, setSelectedCardIds] = React.useState<number[]>([]);
+  const [bulkCategory, setBulkCategory] = React.useState('');
+  const [editingDeckId, setEditingDeckId] = React.useState<string | null>(null);
+  const [editDeckTitle, setEditDeckTitle] = React.useState('');
+  const [editDeckDesc, setEditDeckDesc] = React.useState('');
+  const [editDeckPublic, setEditDeckPublic] = React.useState(false);
+  const selectedIds = selectedCardIds.filter((id) => cards.some((card) => card.id === id));
+  const selectedIdSet = new Set(selectedIds);
+  const duplicateCardIds = React.useMemo(() => findDuplicateCardIds(cards), [cards]);
+
   return (
     <main className="flex-grow min-w-0 p-4 sm:p-6 max-w-4xl w-full mx-auto space-y-6 relative z-10">
       <section className={`p-5 rounded-2xl border shadow-sm ${subContainerClass}`}>
@@ -153,6 +178,76 @@ export default function ManageTabContent({
           </form>
         </div>
         <p className="mt-2 text-[10px] text-slate-500">現在のデッキ: {decks.find((deck) => deck.id === currentDeckId)?.title || '未分類のカード'} / {cards.length}枚</p>
+        {decks.length > 0 && (
+          <div className="mt-3 space-y-2 border-t border-slate-800/60 pt-3">
+            {decks.map((deck) => (
+              <div key={deck.id} className="flex min-w-0 flex-col gap-2 rounded-xl border border-slate-800/60 px-3 py-2 sm:flex-row sm:items-center">
+                {editingDeckId === deck.id ? (
+                  <>
+                    <input
+                      value={editDeckTitle}
+                      onChange={(event) => setEditDeckTitle(event.target.value)}
+                      aria-label="デッキ名"
+                      className={`min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-xs font-bold ${inputBgClass}`}
+                    />
+                    <input
+                      value={editDeckDesc}
+                      onChange={(event) => setEditDeckDesc(event.target.value)}
+                      aria-label="デッキの説明"
+                      placeholder="説明（任意）"
+                      className={`min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-xs ${inputBgClass}`}
+                    />
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-slate-400">
+                      <input type="checkbox" checked={editDeckPublic} onChange={(event) => setEditDeckPublic(event.target.checked)} /> 公開
+                    </label>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await handleUpdateDeck(deck.id, editDeckTitle, editDeckDesc, editDeckPublic);
+                        setEditingDeckId(null);
+                      }}
+                      disabled={!editDeckTitle.trim()}
+                      className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-[10px] font-bold text-white disabled:opacity-40"
+                    >
+                      保存
+                    </button>
+                    <button type="button" onClick={() => setEditingDeckId(null)} className="shrink-0 rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-slate-400">キャンセル</button>
+                  </>
+                ) : (
+                  <>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-bold">{deck.title}</p>
+                      {deck.description && <p className="mt-0.5 truncate text-[10px] text-slate-500">{deck.description}</p>}
+                    </div>
+                    {deck.is_public && <span className="shrink-0 rounded-full border border-green-500/20 bg-green-500/10 px-2 py-0.5 text-[9px] font-bold text-green-500">公開</span>}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingDeckId(deck.id);
+                        setEditDeckTitle(deck.title);
+                        setEditDeckDesc(deck.description || '');
+                        setEditDeckPublic(Boolean(deck.is_public));
+                      }}
+                      className="shrink-0 rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-slate-400 transition hover:text-white"
+                    >
+                      編集
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!window.confirm(`「${deck.title}」を削除しますか？カードは「未分類」に残ります。`)) return;
+                        void handleDeleteDeck(deck.id);
+                      }}
+                      className="shrink-0 rounded-lg border border-rose-500/30 px-3 py-1.5 text-[10px] font-bold text-rose-500 transition hover:bg-rose-500/10"
+                    >
+                      削除
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {decks.length > 0 && cards.length > 0 && (
           <div className="mt-4 flex min-w-0 flex-col sm:flex-row gap-2 border-t border-slate-800/60 pt-4">
             <div className="relative min-w-0 flex-1">
@@ -160,7 +255,11 @@ export default function ManageTabContent({
                 ariaLabel="操作先のデッキ"
                 value={targetDeckId || ''}
                 onChange={(value) => setTargetDeckId(value || null)}
-                options={[{ value: '', label: '操作先のデッキを選択' }, ...decks.filter((deck) => deck.id !== currentDeckId).map((deck) => ({ value: deck.id, label: deck.title }))]}
+                options={[
+                  { value: '', label: '操作先のデッキを選択' },
+                  ...(currentDeckId ? [{ value: '__unassigned__', label: '未分類のカード' }] : []),
+                  ...decks.filter((deck) => deck.id !== currentDeckId).map((deck) => ({ value: deck.id, label: deck.title })),
+                ]}
                 isDark={isDark}
                 className="w-full"
               />
@@ -173,12 +272,29 @@ export default function ManageTabContent({
       </section>
       <div className="flex justify-between items-center px-1">
         <h3 className="text-base font-black tracking-tight">単語帳の管理・編集</h3>
-        <button
-          onClick={() => handleShareDeck('マイベスト英会話', '自分がよく使うフレーズ集')}
-          className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white font-mono font-bold text-[11px] rounded-xl transition flex items-center gap-1 uppercase"
-        >
-          <span>🔗</span> SHARE THIS DECK
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleCSVExport}
+            disabled={cards.length === 0}
+            className="min-h-10 rounded-xl border border-emerald-500/30 px-3 text-xs font-bold text-emerald-600 transition hover:bg-emerald-500/10 disabled:cursor-not-allowed disabled:opacity-40 dark:text-emerald-400"
+          >
+            CSVを書き出す
+          </button>
+          <button
+            onClick={() => {
+              const currentDeck = decks.find((deck) => deck.id === currentDeckId);
+              handleShareDeck(
+                currentDeck?.title || '未分類のカード',
+                currentDeck?.description || 'FLIP-Nで作成した単語帳',
+              );
+            }}
+            disabled={cards.length === 0}
+            className="min-h-10 rounded-xl bg-purple-600 px-3 text-[11px] font-bold text-white transition hover:bg-purple-500"
+          >
+            🔗 SHARE THIS DECK
+          </button>
+        </div>
       </div>
 
       <div className={`p-5 rounded-2xl border shadow-sm transition hover:-translate-y-0.5 ${subContainerClass}`}>
@@ -287,7 +403,7 @@ export default function ManageTabContent({
       <div className={`p-5 rounded-2xl border mt-6 ${isDark ? 'bg-slate-950 border-slate-850' : 'bg-slate-50 border-slate-200'}`}>
         <h3 className="text-xs font-black font-mono mb-2 text-blue-500 tracking-wider">📁 CSV / ANKI DECK IMPORT</h3>
         <p className={`text-[11px] mb-4 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-          他アプリの単語データ（CSV）を取り込みます。「学習する言葉,日本語の意味,例文」の順に並んだファイルに対応。
+          CSVは front, back, example, category の順で入出力できます。ヘッダー付き・なしの形式に対応しています。
         </p>
 
         <label className={`block w-full text-center px-4 py-5 rounded-xl border-2 border-dashed transition-all cursor-pointer ${isDark ? 'border-slate-800 bg-slate-900/50 hover:border-blue-500' : 'border-slate-200 bg-white hover:border-blue-500'}`}>
@@ -329,6 +445,89 @@ export default function ManageTabContent({
 
         <div className="md:col-span-2 space-y-3">
           <h4 className="text-xs font-mono font-bold tracking-widest text-slate-400 uppercase px-1">Deck Cards ({cards.length})</h4>
+          {canManageCards && cards.length > 0 && (
+            <section className={`space-y-3 rounded-2xl border p-3 ${subContainerClass}`} aria-label="カード一括管理">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCardIds(selectedIds.length === cards.length ? [] : cards.map((card) => card.id))}
+                  className="min-h-10 rounded-lg border border-slate-300 px-3 text-xs font-bold dark:border-slate-700"
+                >
+                  {selectedIds.length === cards.length ? '選択解除' : 'すべて選択'}
+                </button>
+                <button
+                  type="button"
+                  disabled={duplicateCardIds.size === 0}
+                  onClick={() => setSelectedCardIds(Array.from(duplicateCardIds))}
+                  className="min-h-10 rounded-lg border border-amber-500/30 px-3 text-xs font-bold text-amber-600 disabled:opacity-40 dark:text-amber-400"
+                >
+                  重複を選択 ({duplicateCardIds.size})
+                </button>
+                {selectedIds.length > 0 && (
+                  <button type="button" onClick={() => setSelectedCardIds([])} className="min-h-10 px-2 text-xs text-slate-500 underline">
+                    選択解除
+                  </button>
+                )}
+                <span className="ml-auto text-xs font-bold text-slate-500">{selectedIds.length}枚選択中</span>
+              </div>
+
+              {selectedIds.length > 0 && (
+                <div className="flex flex-col gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={bulkCategory}
+                      onChange={(event) => setBulkCategory(event.target.value)}
+                      placeholder="変更後のカテゴリ"
+                      aria-label="変更後のカテゴリ"
+                      className={`min-h-10 min-w-0 flex-1 rounded-lg border px-3 text-xs ${inputBgClass}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (await onBulkCategoryUpdate(selectedIds, bulkCategory)) setSelectedCardIds([]);
+                      }}
+                      className="min-h-10 rounded-lg border border-blue-500/30 px-3 text-xs font-bold text-blue-600 dark:text-blue-400"
+                    >
+                      カテゴリ変更
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!targetDeckId}
+                      onClick={async () => {
+                        if (await onBulkMove(false, selectedIds)) setSelectedCardIds([]);
+                      }}
+                      className="min-h-10 rounded-lg border border-amber-500/30 px-3 text-xs font-bold text-amber-600 disabled:opacity-40 dark:text-amber-400"
+                    >
+                      選択を移動
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!targetDeckId}
+                      onClick={async () => {
+                        if (await onBulkMove(true, selectedIds)) setSelectedCardIds([]);
+                      }}
+                      className="min-h-10 rounded-lg border border-cyan-500/30 px-3 text-xs font-bold text-cyan-600 disabled:opacity-40 dark:text-cyan-400"
+                    >
+                      選択をコピー
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!window.confirm(`選択した${selectedIds.length}枚のカードを削除しますか？`)) return;
+                        if (await onBulkDelete(selectedIds)) setSelectedCardIds([]);
+                      }}
+                      className="min-h-10 rounded-lg border border-rose-500/30 px-3 text-xs font-bold text-rose-600 dark:text-rose-400"
+                    >
+                      選択を削除
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    重複は表面・裏面が同じカード（大文字小文字・空白の違いを無視）として判定します。最初の1枚は選択対象に含みません。
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
           <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
             {cards.map((card) => (
               <div key={card.id} className={`min-w-0 p-4 rounded-2xl border transition ${cardClass}`}>
@@ -357,6 +556,24 @@ export default function ManageTabContent({
                   <div className="flex min-w-0 justify-between items-start gap-4">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex min-w-0 items-center gap-2 flex-wrap">
+                        {canManageCards && (
+                          <input
+                            type="checkbox"
+                            aria-label={`${card.front}を選択`}
+                            checked={selectedIdSet.has(card.id)}
+                            onChange={(event) => setSelectedCardIds((previous) => (
+                              event.target.checked
+                                ? [...new Set([...previous, card.id])]
+                                : previous.filter((id) => id !== card.id)
+                            ))}
+                            className="h-4 w-4 shrink-0 accent-blue-600"
+                          />
+                        )}
+                        {duplicateCardIds.has(card.id) && (
+                          <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[8px] font-bold text-amber-600 dark:text-amber-400">
+                            重複
+                          </span>
+                        )}
                         <button
                           onClick={() => toggleCardPublic(card.id, card.is_public)}
                           className={`shrink-0 px-2 py-1 rounded text-xs ${card.is_public ? 'bg-green-500 text-white' : 'bg-slate-600 text-slate-300'}`}
