@@ -33,14 +33,14 @@ npx supabase db push
 The quiz history migration is [`supabase/migrations/20261110000000_create_quiz_attempts.sql`](./supabase/migrations/20261110000000_create_quiz_attempts.sql).
 If the migration has not been applied, quiz answers remain available locally and synchronization reports local-only storage instead of repeatedly failing.
 
-Logged-in users can receive a push notification when review cards are due, even when FLIP-N is closed. Apply the migration in `supabase/migrations/20261126000000_create_push_subscriptions.sql` and configure these environment variables for local development and deployment:
+Logged-in users can receive one push notification per day when review cards are due, even when FLIP-N is closed. On Vercel Hobby, the cron runs daily at 00:00 UTC (09:00 JST), so the account reminder-time setting is not used; guest reminders still use the selected local time while the browser is open. Apply the migration in `supabase/migrations/20261126000000_create_push_subscriptions.sql` and configure these environment variables for local development and deployment:
 
 - `NEXT_PUBLIC_VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`: generate a matching pair with `yarn web-push generate-vapid-keys`. The public key is exposed to the browser; keep the private key secret.
 - `VAPID_SUBJECT`: a contact URI such as `mailto:admin@example.com`.
 - `SUPABASE_SERVICE_ROLE_KEY`: the Supabase service-role key. Keep it server-side and secret.
 - `CRON_SECRET`: a long, random secret used to authorize the scheduled sender.
 
-Vercel runs `/api/push/send` every five minutes; use a deployment plan that supports this cron frequency. Notifications are sent within five minutes of the user's local reminder time, and only when at least one card is due. Guest reminders still require the browser tab to be open.
+Vercel Hobby supports this daily schedule. The endpoint sends at most one notification per user's local day, and only when at least one card is due. More frequent schedules and notifications at each user's selected reminder time require a Vercel plan that supports more frequent Cron Jobs.
 
 ## Learn More
 

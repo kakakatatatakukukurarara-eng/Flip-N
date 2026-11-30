@@ -4,6 +4,7 @@ import StyledSelect from './StyledSelect';
 
 interface SettingsModalProps {
   isDark: boolean;
+  isLoggedIn: boolean;
   isAutoPlay: boolean;
   setIsAutoPlay: (val: boolean) => void;
   audioSpeed: string;
@@ -20,6 +21,7 @@ interface SettingsModalProps {
 
 export default function SettingsModal({
   isDark,
+  isLoggedIn,
   isAutoPlay,
   setIsAutoPlay,
   audioSpeed,
@@ -99,7 +101,9 @@ export default function SettingsModal({
               <div>
                 <p className={`text-sm font-bold ${isDark ? 'text-white' : 'text-slate-800'}`}>復習リマインダー</p>
                 <p className={`mt-1 text-[10px] ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                  ログイン中はアプリを閉じていても、復習カードがある日に通知します
+                  {isLoggedIn
+                    ? 'ログイン中は復習カードがある日に1回通知します。時刻はサーバーのスケジュールに従います。'
+                    : '復習カードを確認する通知を、設定した時刻に表示します。'}
                 </p>
               </div>
               <button
@@ -113,7 +117,7 @@ export default function SettingsModal({
             </div>
             {reminderEnabled && (
               <label className="mt-3 flex items-center justify-between gap-3 text-xs">
-                <span className={isDark ? 'text-slate-300' : 'text-slate-600'}>通知時刻</span>
+                <span className={isDark ? 'text-slate-300' : 'text-slate-600'}>通知時刻（ゲスト利用時）</span>
                 <input
                   type="time"
                   value={reminderTime}

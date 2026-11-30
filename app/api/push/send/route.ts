@@ -11,26 +11,19 @@ type StoredSubscription = {
   endpoint: string;
   p256dh: string;
   auth: string;
-  reminder_time: string;
   time_zone: string;
   last_sent_on: string | null;
 };
 
-function getLocalDateTime(date: Date, timeZone: string) {
+function getLocalDate(date: Date, timeZone: string) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
   }).formatToParts(date);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return {
-    date: `${values.year}-${values.month}-${values.day}`,
-    minutes: Number(values.hour) * 60 + Number(values.minute),
-  };
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
 export async function GET(request: Request) {
@@ -63,7 +56,7 @@ export async function GET(request: Request) {
 
   const { data, error } = await supabase
     .from('push_subscriptions')
-    .select('id, user_id, endpoint, p256dh, auth, reminder_time, time_zone, last_sent_on');
+    .select('id, user_id, endpoint, p256dh, auth, time_zone, last_sent_on');
   if (error) {
     console.error('Failed to load push subscriptions:', error);
     return NextResponse.json({ error: '通知設定を読み込めませんでした。' }, { status: 500 });
@@ -78,7 +71,6 @@ export async function GET(request: Request) {
   for (const row of (data ?? []) as StoredSubscription[]) {
     if (
       !isAllowedPushEndpoint(row.endpoint) ||
-      !/^([01]\d|2[0-3]):[0-5]\d$/.test(row.reminder_time) ||
       !isValidTimeZone(row.time_zone)
     ) {
       console.error('Skipping invalid push subscription settings:', row.id);
@@ -86,12 +78,8 @@ export async function GET(request: Request) {
       continue;
     }
 
-    const localNow = getLocalDateTime(now, row.time_zone);
-    if (row.last_sent_on === localNow.date) continue;
-
-    const [targetHours, targetMinutes] = row.reminder_time.split(':').map(Number);
-    const elapsedMinutes = (localNow.minutes - targetHours * 60 - targetMinutes + 1440) % 1440;
-    if (elapsedMinutes >= 5) continue;
+    const localDate = getLocalDate(now, row.time_zone);
+    if (row.last_sent_on === localDate) continue;
 
     const { count, error: countError } = await supabase
       .from('cards')
@@ -118,7 +106,7 @@ export async function GET(request: Request) {
 
       const { error: updateError } = await supabase
         .from('push_subscriptions')
-        .update({ last_sent_on: localNow.date })
+        .update({ last_sent_on: localDate })
         .eq('id', row.id);
       if (updateError) throw updateError;
       sent += 1;

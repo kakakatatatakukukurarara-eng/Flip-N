@@ -2382,6 +2382,7 @@ export default function UltimateStudyExperience() {
       {isSettingsOpen && (
         <SettingsModal
           isDark={isDark}
+          isLoggedIn={Boolean(user)}
           isAutoPlay={isAutoPlay}
           setIsAutoPlay={setIsAutoPlay}
           audioSpeed={audioSpeed}
