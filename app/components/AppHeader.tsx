@@ -78,11 +78,11 @@ export default function AppHeader({
 
         <div className="flex items-center gap-2 md:hidden">
           {user ? (
-            <button onClick={() => handleLogout(setActiveTab)} className="text-[10px] font-mono border rounded px-2.5 py-1.5 hover:bg-red-500/10 hover:text-red-500 border-slate-700">LOGOUT</button>
+            <button type="button" onClick={() => handleLogout(setActiveTab)} className="text-[10px] font-mono border rounded px-2.5 py-1.5 hover:bg-red-500/10 hover:text-red-500 border-slate-700">LOGOUT</button>
           ) : (
-            <button onClick={() => setAuthMode('login')} className="text-[10px] font-mono border rounded px-2.5 py-1.5 bg-blue-600 text-white border-blue-600">SIGN IN</button>
+            <button type="button" onClick={() => setAuthMode('login')} className="text-[10px] font-mono border rounded px-2.5 py-1.5 bg-blue-600 text-white border-blue-600">SIGN IN</button>
           )}
-          <button onClick={toggleTheme} className={`p-2 rounded-lg border flex items-center justify-center ${isDark ? 'bg-slate-800 border-slate-700 text-yellow-400' : 'bg-slate-100 border-slate-200 text-slate-600'}`}>
+          <button type="button" onClick={toggleTheme} aria-label={isDark ? 'ライトテーマに変更' : 'ダークテーマに変更'} className={`p-2 rounded-lg border flex items-center justify-center ${isDark ? 'bg-slate-800 border-slate-700 text-yellow-400' : 'bg-slate-100 border-slate-200 text-slate-600'}`}>
             {isDark ? <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707m12.728 0l-.707-.707M6.343 6.343l-.707-.707M12 7a5 5 0 100 10 5 5 0 000-10z" /></svg> : <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>}
           </button>
         </div>
@@ -99,7 +99,7 @@ export default function AppHeader({
             className="w-full md:w-48"
           />
         )}
-        <nav className={`flex min-w-0 p-1 rounded-xl border overflow-x-auto w-full md:w-auto backdrop-blur-sm shadow-inner ring-1 ring-inset ${isDark ? 'bg-slate-950/80 border-slate-800 ring-slate-800/70' : 'bg-slate-100/90 border-slate-200 ring-slate-200/80'}`}>
+        <nav aria-label="メインメニュー" className={`flex min-w-0 p-1 rounded-xl border overflow-x-auto w-full md:w-auto backdrop-blur-sm shadow-inner ring-1 ring-inset ${isDark ? 'bg-slate-950/80 border-slate-800 ring-slate-800/70' : 'bg-slate-100/90 border-slate-200 ring-slate-200/80'}`}>
           {[
             { id: 'home', label: 'HOME', icon: <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12l8.954-8.955c.44-.439 1.152-.439 1.591 0L21.75 12M4.5 9.75v10.125c0 .621.504 1.125 1.125 1.125H9.75v-4.875c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125V21h4.125c.621 0 1.125-.504 1.125-1.125V9.75M8.25 21h8.25" /></svg> },
             { id: 'study', label: 'STUDY', icon: <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg> },
@@ -110,6 +110,8 @@ export default function AppHeader({
           ].map((tab) => (
             <button
               key={tab.id}
+              type="button"
+              aria-current={activeTab === tab.id ? 'page' : undefined}
               onClick={() => setActiveTab(tab.id as 'home' | 'study' | 'test' | 'manage' | 'shared' | 'dashboard')}
               className={`px-3 py-2 sm:px-3.5 sm:py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold tracking-wide transition whitespace-nowrap flex items-center gap-1.5 hover:-translate-y-0.5 ${activeTab === tab.id ? (isDark ? 'bg-slate-800 text-blue-400 shadow-sm shadow-blue-500/10' : 'bg-white text-blue-600 shadow-sm shadow-blue-500/20') : (isDark ? 'text-slate-500 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800')}`}
             >
@@ -124,6 +126,10 @@ export default function AppHeader({
             <div className="relative">
               <button
                 ref={avatarButtonRef}
+                type="button"
+                aria-label="ユーザーメニュー"
+                aria-expanded={isUserMenuOpen}
+                aria-haspopup="menu"
                 onClick={() => setIsUserMenuOpen(!isUserMenuOpen)}
                 className="w-10 h-10 rounded-full overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm hover:scale-105 transition-all"
               >
@@ -215,6 +221,7 @@ export default function AppHeader({
             </div>
           ) : (
             <button
+              type="button"
               onClick={() => setAuthMode('login')}
               className="text-[10px] font-mono border rounded px-3 py-1.5 bg-blue-600 text-white border-blue-600 shadow-sm hover:bg-blue-500 transition"
             >
@@ -222,7 +229,7 @@ export default function AppHeader({
             </button>
           )}
 
-          <button onClick={toggleTheme} className={`p-2 rounded-lg border flex items-center justify-center transition hover:scale-105 ${isDark ? 'bg-slate-800 border-slate-700 text-yellow-400' : 'bg-white border-slate-200 text-slate-600 shadow-sm'}`}>
+          <button type="button" onClick={toggleTheme} aria-label={isDark ? 'ライトテーマに変更' : 'ダークテーマに変更'} className={`p-2 rounded-lg border flex items-center justify-center transition hover:scale-105 ${isDark ? 'bg-slate-800 border-slate-700 text-yellow-400' : 'bg-white border-slate-200 text-slate-600 shadow-sm'}`}>
             {isDark ? <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707m12.728 0l-.707-.707M6.343 6.343l-.707-.707M12 7a5 5 0 100 10 5 5 0 000-10z" /></svg> : <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>}
           </button>
         </div>

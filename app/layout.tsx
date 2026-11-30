@@ -11,6 +11,23 @@ export const metadata = {
   title: 'Flip-N | AI単語帳',
   description: 'AIで単語やフレーズを整理して学習できる、間隔反復対応の単語帳アプリ。',
   keywords: ['Flip-N', 'フリップエヌ', '単語帳', 'フラッシュカード', '暗記アプリ', 'AI学習'],
+  applicationName: 'Flip-N',
+  alternates: {
+    canonical: 'https://flip-n.vercel.app/',
+  },
+  openGraph: {
+    type: 'website',
+    locale: 'ja_JP',
+    url: 'https://flip-n.vercel.app/',
+    siteName: 'Flip-N',
+    title: 'Flip-N | AI単語帳',
+    description: 'AIで単語やフレーズを整理して学習できる、間隔反復対応の単語帳アプリ。',
+  },
+  twitter: {
+    card: 'summary',
+    title: 'Flip-N | AI単語帳',
+    description: 'AIで単語やフレーズを整理して学習できる、間隔反復対応の単語帳アプリ。',
+  },
 };
 
 const geistSans = Geist({
@@ -30,7 +47,7 @@ export default function RootLayout({
 }>) {
   return (
     <html
-      lang="en"
+      lang="ja"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <head>
@@ -52,7 +69,15 @@ export default function RootLayout({
         {/* サイズ違い（48x48pxなど）やapple用もあるとより確実です */}
         <link rel="apple-touch-icon" href="/icon.png" />
       </head>
-      <body className="min-h-full flex flex-col">{children}</body>
+      <body className="min-h-full flex flex-col">
+        <a
+          href="#main-content"
+          className="fixed left-3 top-3 z-[10000] -translate-y-20 rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white shadow-lg transition focus:translate-y-0"
+        >
+          本文へスキップ
+        </a>
+        {children}
+      </body>
     </html>
   );
 }

@@ -38,6 +38,10 @@ body {
   letter-spacing: -0.01em;
 }
 
+main {
+  scroll-margin-top: 1rem;
+}
+
 @media (prefers-color-scheme: dark) {
   body {
     background:
